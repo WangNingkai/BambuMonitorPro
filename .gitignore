@@ -23,6 +23,10 @@ local.properties
 !/preview/landscape/
 /preview/landscape/*
 !/preview/landscape/8t-demo.png
+!/preview/landscape/8t-finished-home.png
 !/preview/landscape/8t-idle-machine.png
 !/preview/landscape/8t-ams.png
 !/preview/landscape/8t-plate.png
+!/preview/landscape/8t-smart.png
+!/preview/landscape/8t-printer-on.png
+!/preview/landscape/8t-printer-off.png

@@ -5,6 +5,9 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.*
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.shape.*
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.*
@@ -12,6 +15,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.*
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.graphics.*
 import androidx.compose.ui.unit.*
 import androidx.compose.ui.window.Dialog
@@ -37,53 +41,84 @@ internal fun icon(d:Device)=when {
     }
 }
 
-@Composable fun DevicesPage(app:PanelApp){
+@Composable private fun DeviceLine(text:String,size:Int=16,color:Color=Muted,bold:Boolean=false,mod:Modifier=Modifier){
+    key(text){
+        val scroll=rememberScrollState()
+        Txt(text,size,color,bold,mod.drawWithContent {
+            drawContent()
+            // Check after measurement so short descriptions never get a faded end.
+            if(scroll.canScrollForward && scroll.maxValue!=Int.MAX_VALUE){
+                drawRect(Brush.horizontalGradient(listOf(Color.Transparent,SurfaceColor),
+                    startX=(this.size.width-24.dp.toPx()).coerceAtLeast(0f),endX=this.size.width))
+            }
+        }.horizontalScroll(scroll))
+    }
+}
+
+@Composable private fun DeviceTile(d:Device,state:Reading,detect:Boolean,link:Link,
+                                   edit:()->Unit,sync:(Boolean?)->Unit){
+    val on=state.displayed
+    val active=on==true && !state.unconfirmed
+    val accent=if(active)Mint else Muted
+    Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(18.dp)).background(SurfaceColor)
+        .padding(horizontal=16.dp,vertical=12.dp),verticalArrangement=Arrangement.spacedBy(5.dp)){
+        Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically,
+            horizontalArrangement=Arrangement.spacedBy(12.dp)){
+            Box(Modifier.size(44.dp).background(if(active)Mint.copy(.14f) else Line,CircleShape),
+                contentAlignment=Alignment.Center){Glyph(icon(d),accent,27)}
+            DeviceLine(d.name,22,White,true,Modifier.weight(1f))
+            if(on!=null && !state.unconfirmed)Switch(on,{sync(it)},enabled=state.canToggle,
+                colors=SwitchDefaults.colors(disabledCheckedTrackColor=Mint.copy(.65f),disabledCheckedThumbColor=BG))
+            else IconButton(onClick={sync(null)},enabled=!state.busy){Glyph(Icons.Rounded.Refresh,desc="刷新设备状态")}
+        }
+        Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically,
+            horizontalArrangement=Arrangement.spacedBy(8.dp)){
+            DeviceLine(d.route.label+" · "+d.rule.label,17,mod=Modifier.weight(1f))
+            IconButton(onClick=edit){Glyph(Icons.Rounded.Tune,Muted,24,"配置联动")}
+        }
+        if(state.note.isNotBlank())DeviceLine(state.note,color=Amber)
+        if(d.rule==Rule.FACE && !detect)DeviceLine("前摄未启用，请在面板设置中打开人在检测。")
+        if(d.rule==Rule.AMS){
+            DeviceLine("开启耗材  ${d.types.joinToString("、")}   ·   结束延时 ${d.delayMin} 分钟")
+            if(!link.online || link.report.printing && link.report.current==null)
+                DeviceLine("等待 AMS 数据，保持现状",color=Amber)
+        }
+    }
+}
+
+@Composable fun DevicesPage(app:PanelApp,adding:Boolean,setAdding:(Boolean)->Unit){
     val cfg by app.config.collectAsState()
     val readings by app.readings.collectAsState()
     val link by app.bambu.status.collectAsState()
     var edit by remember { mutableStateOf<Device?>(null) }
     var route by remember { mutableStateOf<Route?>(null) }
     var remove by remember { mutableStateOf<Route?>(null) }
-    SplitPage(first={
-    if(cfg.devices.isEmpty()) Tile(Modifier.fillMaxWidth()){
-        Glyph(Icons.Rounded.Devices,Mint,32)
-        Txt("还没有绑定设备",21,White,true)
-        Hint("选择一种方式接入工作灯、风扇或其他开关，测试读取后再配置联动。")
-    }
-    cfg.devices.forEach { d->
-        val state=readings[d.key]?:Reading()
-        Tile(Modifier.fillMaxWidth()){
-            Row(verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(10.dp)){
-                Glyph(icon(d),if(state.on==true)Mint else Muted,25)
-                Column(Modifier.weight(1f)){
-                    Txt(d.name,20,White,true)
-                    Txt(d.route.label+" · "+d.rule.label,16,Muted)
-                }
-                IconButton(onClick={edit=d}){Glyph(Icons.Rounded.Tune,White,22,"配置联动")}
-                if(state.on!=null)Switch(state.on,{app.sync(d,it)},enabled=!state.busy)
-                else IconButton(onClick={app.sync(d)},enabled=!state.busy){Glyph(Icons.Rounded.Refresh)}
+    if(cfg.devices.isEmpty()){
+        Box(Modifier.fillMaxSize(),contentAlignment=Alignment.Center){
+            Column(horizontalAlignment=Alignment.CenterHorizontally,verticalArrangement=Arrangement.spacedBy(14.dp)){
+                Glyph(Icons.Rounded.Devices,Muted,48)
+                Txt("还没有绑定设备",21,White,true)
+                Action("添加设备",Icons.Rounded.Add,Modifier.width(200.dp),filled=true){setAdding(true)}
             }
-            if(state.note.isNotBlank())Txt(state.note,13,Amber,lines=3)
-            if(d.rule==Rule.FACE && !cfg.detect)Hint("前摄未启用，请在面板设置中打开人在检测。")
-            if(d.rule==Rule.AMS){
-                val r=link.report
-                Hint("开启耗材  ${d.types.joinToString("、")}   ·   结束延时 ${d.delayMin} 分钟")
-                if(!link.online || r.printing && r.current==null) Txt("等待 AMS 数据，保持现状",13,Amber)
+        }
+    }else{
+        LazyVerticalGrid(columns=GridCells.Adaptive(295.dp),modifier=Modifier.fillMaxSize(),
+            contentPadding=PaddingValues(start=12.dp,end=12.dp,bottom=12.dp,top=4.dp),
+            horizontalArrangement=Arrangement.spacedBy(12.dp),verticalArrangement=Arrangement.spacedBy(12.dp)){
+            items(cfg.devices,key={it.key}){d->
+                DeviceTile(d,readings[d.key]?:Reading(),cfg.detect,link,{edit=d}){app.sync(d,it)}
             }
         }
     }
-    }) {
-    Tile(Modifier.fillMaxWidth()){
-        Txt("添加设备",21,White,true)
+    if(adding && route==null && remove==null && edit==null)Sheet("添加设备",{setAdding(false)}){
         Action(if(cfg.mi.isEmpty())"扫码连接米家" else "从米家账号选择",Icons.Rounded.QrCode2,Modifier.fillMaxWidth(),filled=true){route=Route.MI}
         Hint("米家中国大陆账号，使用另一台手机扫码。设备列表与控制通过小米云端完成，需要联网。")
-        Action("局域网直连",Icons.Rounded.Wifi,Modifier.fillMaxWidth()){edit=Device()}
+        Action("局域网直连",Icons.Rounded.Wifi,Modifier.fillMaxWidth()){setAdding(false);edit=Device()}
         Hint("支持本地 MIoT 开关的设备需要 IP 和 Token。")
         Action("Home Assistant",Icons.Rounded.Home,Modifier.fillMaxWidth(),Blue){route=Route.HA}
         Hint("选择现有的灯、风扇、开关或辅助开关。已有 HA 自动化时请选择手动，避免重复控制。")
         if(cfg.mi.isNotBlank())TextButton(onClick={remove=Route.MI}){Txt("退出米家账号",14,Red)}
         if(cfg.haUrl.isNotBlank())TextButton(onClick={remove=Route.HA}){Txt("断开 Home Assistant",14,Red)}
-    }
     }
     remove?.let { rt->
         AlertDialog(onDismissRequest={remove=null},title={Txt("断开 ${rt.label}？",18,White,true)},
@@ -93,7 +128,7 @@ internal fun icon(d:Device)=when {
                 app.save(if(rt==Route.HA)c.copy(haUrl="",haToken="") else c.copy(mi=""));remove=null
             }){Txt("断开",14,Red)}},dismissButton={TextButton(onClick={remove=null}){Txt("取消")}})
     }
-    route?.let { rt->Picker(app,rt,{route=null}){route=null;edit=it} }
+    route?.let { rt->Picker(app,rt,{route=null}){route=null;setAdding(false);edit=it} }
     edit?.let { d-> Editor(app,d){edit=null} }
 }
 

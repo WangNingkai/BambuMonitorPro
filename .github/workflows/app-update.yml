@@ -1,0 +1,47 @@
+name: Publish app update metadata
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing published release tag
+        required: true
+        type: string
+permissions:
+  contents: write
+concurrency:
+  group: app-update-metadata
+  cancel-in-progress: false
+jobs:
+  publish:
+    if: github.repository == 'daxiaamu/BambuMonitorPro' && (github.event_name == 'release' || github.ref == 'refs/heads/main')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - name: Generate and verify update metadata
+        env:
+          TAG: ${{ inputs.tag || github.event.release.tag_name }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v[0-9][0-9A-Za-z.+_-]*$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" > "$RUNNER_TEMP/release.json"
+          unset GH_TOKEN
+          export PATH="$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1):$PATH"
+          python3 updates/publish.py "$RUNNER_TEMP/release.json"
+      - name: Publish manifest and pointer together
+        run: |
+          set -euo pipefail
+          git config user.name github-actions[bot]
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add updates
+          if git diff --cached --quiet; then exit 0; fi
+          git commit -m "Publish verified app update metadata"
+          git fetch origin main
+          git diff --quiet HEAD^ origin/main -- updates .github/workflows/app-update.yml || exit 1
+          git rebase origin/main
+          git push origin HEAD:main

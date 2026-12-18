@@ -1,6 +1,6 @@
 package com.daxiaamu.bambumonitor
 
-import android.graphics.BitmapFactory
+import java.io.File
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
@@ -13,9 +13,9 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.*
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.*
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.unit.*
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.first
 import java.io.IOException
 import java.util.Locale
 
@@ -35,23 +35,39 @@ private fun Throwable.cardError()=when(this){
     is IOException->"读取失败，请检查存储卡和局域网"
     else->"无法读取切片信息，请检查文件格式"
 }
-@Composable internal fun CardPage(app:PanelApp,link:Link,r:Report,demo:Boolean,visible:Boolean,started:(PrintPlan)->Unit){
+@Composable internal fun CardPage(app:PanelApp,link:Link,r:Report,demo:Boolean,visible:Boolean,onHome:()->Unit,
+    header:@Composable (@Composable ()->Unit)->Unit,started:(PrintPlan,ModelPreview?)->Unit){
     val config by app.config.collectAsState()
     val printer=config.printer
     val online=demo || link.online
     var dir by remember(printer){mutableStateOf("/")}
     var selected by remember(printer){mutableStateOf<CardItem?>(null)}
-    var refresh by remember{mutableIntStateOf(0)}
-    var files by remember{mutableStateOf(emptyList<CardItem>())}
+    var refresh by remember(printer,dir){mutableIntStateOf(0)}
+    var directory by remember(printer,dir,demo){
+        mutableStateOf(if(demo)null else app.bambu.directories.get(printer,dir))
+    }
+    var completedRefresh by remember(printer,dir,demo){mutableIntStateOf(-1)}
     var recent by remember{mutableStateOf(true)}
-    var query by remember(dir){mutableStateOf("")}
-    var searching by remember(dir,visible){mutableStateOf(false)}
+    var query by remember(printer,dir){mutableStateOf("")}
+    var searching by remember(printer,dir,visible){mutableStateOf(false)}
     val today=remember(refresh){java.time.LocalDate.now()}
-    val rows=remember(files,query,recent,today){cardRows(files,query,recent,today)}
-    val scroll=key(dir,query,recent){rememberLazyListState()}
+    val scroll=key(printer,dir,query,recent){rememberLazyListState()}
+    val activeScroll by rememberUpdatedState(scroll)
+    val snapshot=directory
+    val shown=if(query.isBlank())snapshot else key(printer,dir,query,recent){
+        val filtered by produceState<DirectorySnapshot?>(null,snapshot){
+            value=withContext(Dispatchers.Default){
+                DirectorySnapshot.partial(snapshot?.rows(recent).orEmpty().filter{it.name.contains(query,true)})
+            }
+        }
+        filtered
+    }
+    val rows=shown?.rows(recent).orEmpty()
+    var slice by remember{mutableStateOf<File?>(null)}
+    var preview by remember{mutableStateOf<ModelPreview?>(null)}
     var plates by remember{mutableStateOf(emptyList<Plate>())}
-    var message by remember{mutableStateOf("")}
-    var loading by remember{mutableStateOf(false)}
+    var message by remember(printer,dir,selected){mutableStateOf("")}
+    var loading by remember(printer,dir,selected){mutableStateOf(true)}
     var sending by remember{mutableStateOf(false)}
     var confirm by remember{mutableStateOf<PrintPlan?>(null)}
     val scope=rememberCoroutineScope()
@@ -65,45 +81,89 @@ private fun Throwable.cardError()=when(this){
     }
     fun up(){
         if(sending)return
-        if(selected!=null)selected=null else dir=dir.substringBeforeLast('/').ifEmpty{"/"}
+        when{
+            selected!=null->selected=null
+            dir!="/"->dir=dir.substringBeforeLast('/').ifEmpty{"/"}
+            else->onHome()
+        }
     }
-    BackHandler(sending || selected!=null || dir!="/"){up()}
+    BackHandler{up()}
     LaunchedEffect(printer,dir,refresh,selected,online,visible){
         confirm=null
-        message="";loading=false;plates=emptyList()
-        if(!visible || !online){files=emptyList();message="请先连接 P1S";return@LaunchedEffect}
-        loading=true
+        message="";loading=false;plates=emptyList();slice=null;preview=null
+        if(!visible || !online){
+            completedRefresh=-1
+            if(!online){directory=null;message="请先连接 P1S"}
+            return@LaunchedEffect
+        }
         val item=selected
+        if(item==null && completedRefresh==refresh)return@LaunchedEffect
+        loading=true
+        var tmp:File?=null
         try{
             if(item==null){
-                files=emptyList()
-                files=if(demo)if(dir=="/") examples else examples.drop(1).map{it.copy(path="/cache/"+it.name)}
-                    else app.bambu.card().list(dir)
+                val path=dir
+                val previous=directory
+                val all=when{
+                    demo->if(path=="/")examples else examples.drop(1).map{it.copy(path="/cache/"+it.name)}
+                    previous!=null && previous.size>0->app.bambu.card().list(path)
+                    else->app.bambu.card().list(path){batch->
+                        val partial=DirectorySnapshot.partial(batch)
+                        withContext(Dispatchers.Main.immediate){
+                            ensureActive()
+                            if(dir==path && selected==null)directory=partial
+                        }
+                    }
+                }
+                val result=if(demo)DirectorySnapshot.complete(all,today)
+                    else withContext(Dispatchers.Default){DirectorySnapshot.complete(all,today)}
+                ensureActive()
+                if(dir!=path || selected!=null)return@LaunchedEffect
+                if(!demo)app.bambu.directories.put(printer,path,result)
+                // Stable row keys retain the reader's position. If still at the
+                // top, show the newest files rather than pinning the first arrival.
+                if(activeScroll.isScrollInProgress)snapshotFlow{activeScroll.isScrollInProgress}.first{!it}
+                if(activeScroll.firstVisibleItemIndex==0 && activeScroll.firstVisibleItemScrollOffset==0)
+                    activeScroll.requestScrollToItem(0)
+                directory=result
+                completedRefresh=refresh
             }else{
                 if(demo)plates=if(item.raw)listOf(Plate(0)) else listOf(1,2).map{idx->
                     Plate(idx,listOf(Material(1,"PLA","61E4B0")),1,"Bambu Lab P1S","0.4",3100*idx)
                 }else{
                     var previous=-1L
-                    plates=app.bambu.card().inspect(item,app.cacheDir){bytes->
+                    val file=File.createTempFile("slice-",".tmp",app.cacheDir)
+                    tmp=file
+                    if(item.raw){plates=listOf(Plate(0));loading=false}
+                    plates=app.bambu.card().download(item,file){bytes->
                         val percent=bytes*100/item.size
-                        if(percent!=previous){previous=percent;message="读取切片  $percent%"}
+                        if(!item.raw && percent!=previous){previous=percent;message="读取切片  $percent%"}
                     }
+                    slice=file
                 }
                 message=""
+                loading=false
+                if(tmp!=null)awaitCancellation()
             }
         }catch(e:CancellationException){throw e}
-        catch(e:Exception){message=e.cardError()}
-        finally{loading=false}
+        catch(e:Exception){
+            ensureActive()
+            if(item?.raw!=true)message=e.cardError()
+        }
+        finally{if(isActive)loading=false;tmp?.delete()}
     }
     val item=selected
+    val browsing=item==null && (snapshot?.size?:0)>0
+    header {
+        PanelBack(if(item==null && dir=="/")"返回首页" else "返回目录",enabled=!sending){up()}
+    }
     Column(Modifier.fillMaxSize().padding(horizontal=11.dp).padding(bottom=9.dp),verticalArrangement=Arrangement.spacedBy(6.dp)){
         Row(Modifier.fillMaxWidth().height(46.dp),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(10.dp)){
-            if(item!=null || dir!="/")IconButton(onClick={up()},enabled=!sending){Glyph(Icons.Rounded.ArrowBack,Mint,26,"返回目录")}
-            else Glyph(Icons.Rounded.SdCard,Mint,26)
             Txt(item?.name ?: if(dir=="/")"存储卡" else "存储卡$dir",20,White,true,Modifier.weight(1f))
-            if(item==null && !loading && message.isBlank()){
-                Txt("${rows.count{!it.folder}} 个文件",16,Muted)
-                TextButton(onClick={recent=!recent}){
+            if(browsing){
+                if(loading)CircularProgressIndicator(Modifier.size(18.dp),color=Mint,strokeWidth=2.dp)
+                Txt("${shown?.fileCount?:0} 个文件",16,Muted)
+                if(snapshot?.complete==true)TextButton(onClick={recent=!recent}){
                     Glyph(Icons.Rounded.Sort,Blue,21)
                     Txt(if(recent)"最新" else "名称",17,Blue,true)
                 }
@@ -114,7 +174,7 @@ private fun Throwable.cardError()=when(this){
             }
             if(!sending && !loading)TextButton(onClick={refresh++}){Glyph(Icons.Rounded.Refresh,Blue,22);Txt("刷新",17,Blue,true)}
         }
-        if(loading || message.isNotBlank() || item==null && files.isEmpty()){
+        if(!browsing && (loading || message.isNotBlank() || item==null)){
             Column(Modifier.weight(1f).fillMaxWidth().clip(rounded).background(SurfaceColor).padding(16.dp),
                 horizontalAlignment=Alignment.CenterHorizontally,verticalArrangement=Arrangement.spacedBy(10.dp,Alignment.CenterVertically)){
                 if(loading)LinearProgressIndicator(Modifier.width(230.dp))
@@ -124,10 +184,11 @@ private fun Throwable.cardError()=when(this){
                 if(!loading && item!=null)TextButton(onClick={up()}){Txt("返回文件列表",18,Mint)}
             }
         }else if(item==null){
+            if(message.isNotBlank())Txt("$message · 列表可能不完整，请刷新",16,Amber,lines=2)
             if(query.isNotBlank()){
                 Row(Modifier.fillMaxWidth().clip(rounded).background(SurfaceColor).clickable{query=""}.padding(10.dp),
                     verticalAlignment=Alignment.CenterVertically){
-                    Txt(if(rows.isEmpty())"没有匹配文件 · $query" else "正在筛选 · $query",17,Mint,true,Modifier.weight(1f))
+                    Txt(if(rows.isEmpty() && !loading && shown!=null)"没有匹配文件 · $query" else "正在筛选 · $query",17,Mint,true,Modifier.weight(1f))
                     Txt("清除",17,Blue,true)
                 }
             }
@@ -151,7 +212,7 @@ private fun Throwable.cardError()=when(this){
             }
         }else if(plates.isNotEmpty()){
             key(item,plates){
-                PlateView(item,plates,r,reason,sending){confirm=it}
+                PlateView(item,plates,r,reason,sending,slice,demo,{preview=it}){confirm=it}
             }
         }
     }
@@ -173,6 +234,16 @@ private fun Throwable.cardError()=when(this){
             Txt(if(plan.item.raw)"原始 G-code · 按文件中的指令运行" else
                 "第 ${plan.plate.number} 盘 · "+(if(plan.ams)plan.plate.materials.joinToString("  "){"${it.index} → ${slotName(plan.mapping[it.index]?.number?:255)}"} else "外置料架")+
                 (if(plan.level)" · 自动调平" else " · 不调平")+(if(plan.timelapse)" · 延时摄影" else ""),17,Mint,true,lines=12)
+            if(plan.ams){
+                val amounts=plan.plate.materials.mapNotNull{m->m.grams?.let{g->plan.mapping[m.index]?.number?.let{it to g}}}
+                    .groupBy({it.first},{it.second}).mapValues{it.value.sum()}
+                if(amounts.isNotEmpty()){
+                    val short=amounts.any{(slot,g)->r.slots.find{it.number==slot}?.remainingGrams?.let{it<g}==true}
+                    Txt((if(short)"余量可能不足 · " else "预计用料  ")+amounts.entries.joinToString("  "){
+                        slotName(it.key)+" "+String.format(Locale.ROOT,"%.1f g",it.value)
+                    },17,if(short)Red else White,true,lines=6)
+                }
+            }
             Txt(warning?:"请确认切片匹配 P1S、喷嘴、打印板和耗材。移除旧成品并清空运动范围，启动后会加热并移动。",17,Amber,lines=4)
             Row(horizontalArrangement=Arrangement.spacedBy(8.dp)){
                 Action("取消",Icons.Rounded.Close,Modifier.weight(1f),White,enabled=!sending){confirm=null}
@@ -181,10 +252,10 @@ private fun Throwable.cardError()=when(this){
                     sending=true
                     scope.launch{
                         try{
-                            if(!demo)app.bambu.startPrint(plan,printer)
+                            if(!demo)app.bambu.startPrint(plan,printer,measureUsage(slice,plan.plate))
                             confirm=null
                             if(!demo)app.notice("打印请求已发送，请以打印机上报为准")
-                            started(plan)
+                            started(plan,preview?.takeIf{it.plate==plan.plate})
                         }catch(e:CancellationException){throw e}
                         catch(e:Exception){confirm=null;app.notice(if(e is DeviceError)e.detail else "发送异常，请核对打印机状态，勿重复开打")}
                         finally{sending=false}
@@ -194,17 +265,10 @@ private fun Throwable.cardError()=when(this){
         }
     }
 }
-@Composable private fun PlateView(item:CardItem,plates:List<Plate>,r:Report,reason:String?,sending:Boolean,confirm:(PrintPlan)->Unit){
+@Composable private fun PlateView(item:CardItem,plates:List<Plate>,r:Report,reason:String?,sending:Boolean,
+    file:File?,demo:Boolean,publish:(ModelPreview)->Unit,confirm:(PrintPlan)->Unit){
     var page by remember{mutableIntStateOf(0)}
     val plate=plates[page]
-    val preview=remember(plate){
-        plate.thumb?.let{data->
-            val options=BitmapFactory.Options().apply{inJustDecodeBounds=true}
-            BitmapFactory.decodeByteArray(data,0,data.size,options)
-            if(options.outWidth in 1..2048 && options.outHeight in 1..2048)
-                BitmapFactory.decodeByteArray(data,0,data.size)?.asImageBitmap() else null
-        }
-    }
     var ams by remember(plate){mutableStateOf(plate.materials.isNotEmpty() && (plate.materials.size>1 || r.slots.isNotEmpty()))}
     var mapping by remember(plate){mutableStateOf<Map<Int,Spool>>(emptyMap())}
     var picking by remember(plate){mutableStateOf<Material?>(null)}
@@ -220,10 +284,13 @@ private fun Throwable.cardError()=when(this){
                 Box(Modifier.weight(1f),contentAlignment=Alignment.Center){Txt("第 ${plate.number} 盘",19,White,true)}
                 IconButton(onClick={page++},enabled=page<plates.lastIndex){Glyph(Icons.Rounded.ChevronRight,if(page<plates.lastIndex)Mint else Muted,28,"下一盘")}
             }
-            Box(Modifier.weight(1f).fillMaxWidth(),contentAlignment=Alignment.Center){
-                if(preview!=null)Image(preview,"打印盘预览",Modifier.fillMaxSize(),contentScale=ContentScale.Fit)
-                else Glyph(Icons.Rounded.ViewInAr,Blue,65)
+            val example=when{
+                !demo -> null
+                item.raw -> 3
+                item.name.contains("花瓶") -> 0
+                else -> plate.number
             }
+            FileModel(file,plate,example,Modifier.weight(1f).fillMaxWidth(),publish)
             Txt(if(item.raw)"G-code" else plate.model.ifBlank{"请核对切片机型"},17,White,true)
             Txt(listOfNotNull(item.displaySize(),if(plate.seconds>0)"约 ${(plate.seconds+59)/60} 分" else null,
                 if(plate.nozzle.isNotBlank())plate.nozzle+" mm" else null).joinToString(" · "),16,Muted)

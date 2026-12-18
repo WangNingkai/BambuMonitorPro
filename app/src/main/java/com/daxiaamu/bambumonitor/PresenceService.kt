@@ -51,6 +51,7 @@ class PresenceService:LifecycleService() {
         try {
             startForeground(11,note)
             app.sensorActive=true
+            app.backgroundPolicy()
             app.cameraNote.value="正在启动前摄"
             detector=FaceDetection.getClient(FaceDetectorOptions.Builder()
                 .setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_FAST).setMinFaceSize(0.10f).build())
@@ -100,19 +101,25 @@ class PresenceService:LifecycleService() {
             val input=InputImage.fromMediaImage(image,frame.imageInfo.rotationDegrees)
             client.process(input).addOnCompleteListener { result ->
                 running=false;frame.close()
-                if(!done && now()-lastTry<5000 && result.isSuccessful && app.config.value.detect && (app.visible || app.asleep)){
+                if(!done && now()-lastTry<5000 && result.isSuccessful && app.config.value.detect){
                     lastOk=now()
-                    presence(timer.frame(lastOk,result.result.isNotEmpty()))
+                    presence(result.result.isNotEmpty())
                 }
             }
         }catch(e:Exception){ running=false;frame.close();fail() }
     }
 
     @Suppress("DEPRECATION")
-    private fun presence(seen:Boolean?){
+    private fun presence(found:Boolean){
+        val cfg=app.config.value
+        val seen=timer.frame(lastOk,found)
         app.face.value=seen
-        app.cameraNote.value=when(seen){true->"有人";false->"无人";null->"检测中"}
-        if(seen==true) {
+        app.cameraNote.value=when {
+            seen==false || timer.screenDue(lastOk,0L,cfg.screenDelay) -> "无人"
+            seen==true -> "有人"
+            else -> "检测中"
+        }
+        if(found) {
             app.black.value=false
             if(app.asleep) {
                 runCatching {
@@ -123,14 +130,15 @@ class PresenceService:LifecycleService() {
                 keep?.let { if(it.isHeld) it.release() }
                 lifecycleScope.launch {
                     delay(6500)
-                    if(!app.visible && !app.asleep) app.leavePanel()
+                    if(!app.visible && !app.asleep) app.backgroundPolicy()
                 }
             }
             return
         }
-        if(seen!=false || !app.visible || now()-app.touched<30000 || app.black.value || app.asleep) return
+        if(!app.visible || app.black.value || app.asleep) return
+        if(!timer.screenDue(lastOk,app.touched,cfg.screenDelay)) return
         app.black.value=true
-        if(app.config.value.lock && app.authorized) {
+        if(cfg.lock && app.authorized) {
             runCatching {
                 app.asleep=true
                 keep=power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK,"BambuPanel:camera").apply { acquire() }
@@ -150,6 +158,8 @@ class PresenceService:LifecycleService() {
         detector?.close()
         keep?.let { if(it.isHeld) it.release() }
         app.sensorActive=false
+        app.asleep=false
+        app.backgroundPolicy()
         app.face.value=null
         app.black.value=false
         super.onDestroy()

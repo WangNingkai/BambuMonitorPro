@@ -7,7 +7,14 @@ import android.content.pm.PackageManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.background
+import androidx.compose.foundation.basicMarquee
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.semantics.Role
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.*
@@ -23,16 +30,39 @@ import androidx.compose.ui.unit.*
         keyboardOptions=KeyboardOptions(keyboardType=if(secret) KeyboardType.Password else if(numeric) KeyboardType.Number else KeyboardType.Text))
 }
 @Composable fun Hint(s:String)=Txt(s,16,Muted,lines=10)
-@Composable fun SwitchRow(name:String,value:Boolean,changed:(Boolean)->Unit){
+@Composable fun SwitchRow(name:String,value:Boolean,onHelp:(()->Unit)?=null,changed:(Boolean)->Unit){
     Row(verticalAlignment=Alignment.CenterVertically){
-        Txt(name,18,White,true,Modifier.weight(1f));Switch(checked=value,onCheckedChange=changed)
+        Row(Modifier.weight(1f),verticalAlignment=Alignment.CenterVertically){
+            Txt(name,18,White,true,Modifier.weight(1f,fill=false))
+            if(onHelp!=null)IconButton(onClick=onHelp,modifier=Modifier.size(48.dp)){
+                Glyph(Icons.Rounded.HelpOutline,Muted,22,"${name}说明")
+            }
+        }
+        Switch(checked=value,onCheckedChange=changed)
     }
 }
-@Composable fun SettingsPage(activity:MainActivity,connected:()->Unit) {
+@Composable private fun ScreenDelayPicker(current:ScreenDelay,select:(ScreenDelay)->Unit){
+    Txt("离开后自动息屏",18,White,true)
+    Row(Modifier.fillMaxWidth().selectableGroup(),horizontalArrangement=Arrangement.spacedBy(4.dp)){
+        ScreenDelay.entries.forEach { delay ->
+            val selected=current==delay
+            Box(Modifier.weight(1f).heightIn(min=48.dp).clip(RoundedCornerShape(12.dp))
+                .background(if(selected) Mint else BG)
+                .selectable(selected=selected,role=Role.RadioButton){ if(!selected) select(delay) },
+                contentAlignment=Alignment.Center){
+                Txt(delay.label,16,if(selected) BG else White,true)
+            }
+        }
+    }
+}
+
+@Composable internal fun SettingsPage(activity:MainActivity,showUpdate:(ReleaseInfo)->Unit,connected:()->Unit) {
     val app=activity.app
     val cfg by app.config.collectAsState()
     val sensor by app.cameraNote.collectAsState()
-    var draft by remember { mutableStateOf(cfg.printer) }
+    val monitoring by app.monitoring.collectAsState()
+    var draft by remember(cfg.printer) { mutableStateOf(cfg.printer) }
+    var showConnectionHelp by remember { mutableStateOf(false) }
     var manual by remember { mutableStateOf(false) }
     var discover by remember { mutableStateOf(false) }
     var pending by remember { mutableStateOf<Printer?>(null) }
@@ -67,13 +97,19 @@ import androidx.compose.ui.unit.*
     SplitPage(first={
     Tile(Modifier.fillMaxWidth(),compact=true){
         Row(verticalAlignment=Alignment.CenterVertically){
-            Txt("连接 P1S",20,White,true,Modifier.weight(1f))
+            Row(Modifier.weight(1f),verticalAlignment=Alignment.CenterVertically){
+                val showAddress=!manual && draft.ip.isNotBlank()
+                Txt(if(showAddress)draft.ip else "连接打印机",if(showAddress)18 else 20,White,true,
+                    Modifier.weight(1f,fill=false).basicMarquee())
+                IconButton(onClick={showConnectionHelp=true},modifier=Modifier.size(48.dp)){
+                    Glyph(Icons.Rounded.HelpOutline,Muted,22,"连接说明")
+                }
+            }
             if(manual) TextButton(onClick={draft=cfg.printer;manual=false;fallback=false}){Txt("返回",17,Mint,true)}
-            else if(draft.ip.isNotBlank()) TextButton(onClick={discover=true}){Txt("更换打印机",17,Mint,true)}
+            else if(draft.ip.isNotBlank()) TextButton(onClick={discover=true}){Txt("更换",17,Mint,true)}
         }
         if(!manual && draft.ip.isBlank()){
-            Txt("手机和打印机连上同一 Wi-Fi，选中打印机后只需填写访问码。",18,Muted,lines=3)
-            Spacer(Modifier.height(4.dp))
+            Txt("连接同一 Wi-Fi，选择打印机后填写访问码。",18,Muted,lines=3)
             Action("查找打印机",Icons.Rounded.Search,Modifier.fillMaxWidth(),filled=true){discover=true}
             Action("手动输入 IP",Icons.Rounded.Keyboard,Modifier.fillMaxWidth(),Blue){enterManual()}
         }else{
@@ -86,18 +122,12 @@ import androidx.compose.ui.unit.*
                     }
                 }
                 if(fallback) Field("打印机序列号",draft.serial){draft=draft.copy(serial=it.trim().uppercase())}
-            }else{
-                Row(verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(8.dp)){
-                    Glyph(Icons.Rounded.Print,Mint,24)
-                    Txt(draft.ip,20,White,true)
-                }
             }
             Field("8 位访问码",draft.code,true){draft=draft.copy(code=it.trim())}
             Action("保存并连接",Icons.Rounded.Wifi,Modifier.fillMaxWidth(),enabled=if(fallback)draft.ready else draft.canIdentify,filled=true){
                 if(draft.ready)savePrinter(draft) else pending=draft
             }
         }
-        Hint("在打印机的 WLAN 设置里查看访问码。首次连接请使用可信网络。")
         if(cfg.printer.ready && !manual){
             Row {
                 TextButton(onClick={reset=true}){Txt("重置信任",16,Amber)}
@@ -106,6 +136,10 @@ import androidx.compose.ui.unit.*
                 }){Txt("移除打印机",16,Red)}
             }
         }
+    }
+    UpdateCard(activity,showUpdate)
+    if(showConnectionHelp)Sheet("连接说明",{showConnectionHelp=false}){
+        Hint("在打印机的 WLAN 设置里查看 8 位访问码。首次连接请使用可信网络。")
     }
     if(discover) DiscoveryDialog({discover=false},{enterManual()}){ picked->
         draft=draft.select(picked)
@@ -128,12 +162,18 @@ import androidx.compose.ui.unit.*
         dismissButton={TextButton(onClick={reset=false}){Txt("取消")}})
     }) {
     Tile(Modifier.fillMaxWidth()){
-        SwitchRow("前摄人在检测",cfg.detect){on->
+        var showPresenceHelp by remember { mutableStateOf(false) }
+        SwitchRow("前摄人在检测",cfg.detect,onHelp={showPresenceHelp=true}){on->
             if(on && activity.checkSelfPermission(Manifest.permission.CAMERA)!=PackageManager.PERMISSION_GRANTED)
                 permission.launch(Manifest.permission.CAMERA)
             else app.save(cfg.copy(detect=on))
         }
-        Hint("识别人脸后亮屏，离开 30 秒后全黑并降至最低亮度。轻触可唤醒。只在本机分析，不保存或上传前摄画面。")
+        ScreenDelayPicker(cfg.screenDelay){ app.save(app.config.value.copy(screenDelay=it)) }
+        if(showPresenceHelp)Sheet("前摄人在检测说明",{showPresenceHelp=false}){
+            Txt("每次检测到人脸或触碰屏幕，都会重新开始息屏计时。",18,White,lines=4)
+            Txt("默认息屏时，屏幕全黑并降至最低亮度。靠近镜头或轻触屏幕即可唤醒。",18,White,lines=4)
+            Txt("在后台和息屏时，前摄仍会检测人脸并执行联动。画面只在本机分析，不保存、不上传。关闭检测即可停用前摄。",17,Muted,lines=6)
+        }
         if(cfg.detect || app.authorized){
             Txt(sensor,14,Mint)
             if(cfg.detect && !app.sensorActive) TextButton(onClick={permission.launch(Manifest.permission.CAMERA)}) {Txt("重新授权并启动")}
@@ -143,7 +183,7 @@ import androidx.compose.ui.unit.*
                     runCatching {
                         admin.launch(Intent(DevicePolicyManager.ACTION_ADD_DEVICE_ADMIN)
                             .putExtra(DevicePolicyManager.EXTRA_DEVICE_ADMIN,app.admin)
-                            .putExtra(DevicePolicyManager.EXTRA_ADD_EXPLANATION,"只用于人离开 30 秒后锁定屏幕。"))
+                            .putExtra(DevicePolicyManager.EXTRA_ADD_EXPLANATION,"仅在无人且无触控达到设定时长后锁定屏幕。"))
                     }.onFailure {app.notice("系统不支持设备管理锁屏")}
                 } else {
                     if(!on && app.authorized) runCatching { app.policy.removeActiveAdmin(app.admin) }
@@ -153,7 +193,11 @@ import androidx.compose.ui.unit.*
             Hint("选用系统熄屏需要设备管理权限。有密码时仍需手动解锁，部分手机熄屏后会停用相机或禁止唤醒。遇到这种情况请使用默认黑屏。关闭此选项可撤销管理权限。")
         }
     }
+    if(cfg.printer.ready && !monitoring){
+        Txt("后台监听未启动，请检查系统后台运行权限。",16,Amber,lines=3)
+    }
+    DesktopPanel(activity)
     WirelessPanel(activity)
-    Hint("拓竹工作台  1.4.3   ·   非官方应用\n工作台需常驻前台。离开应用会暂停连接与联动。请在左侧「米家」中绑定米家或现有 Home Assistant。")
+    Hint("拓竹工作台  ${BuildConfig.VERSION_NAME}   ·   非官方应用\n如系统清理工作台，请允许后台运行，并在最近任务中锁定工作台。请在左侧「智能」中绑定米家或现有 Home Assistant。")
     }
 }

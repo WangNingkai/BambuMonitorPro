@@ -43,7 +43,16 @@ private class Vault(context:Context) {
         return Config.decode(String(cipher.doFinal(bytes,12,bytes.size-12)))
     }
 }
-data class Reading(val on:Boolean?=null,val busy:Boolean=false,val note:String="等待同步")
+data class Reading(val on:Boolean?=null,val busy:Boolean=false,val note:String="等待同步",
+                   val pending:Boolean?=null,val unconfirmed:Boolean=false) {
+    val displayed get()=pending ?: on
+    val canToggle get()=on!=null && !busy && !unconfirmed
+    internal fun begin(target:Boolean?):Reading? {
+        if(busy || target!=null && unconfirmed)return null
+        return copy(busy=true,pending=target,note="")
+    }
+    internal fun failed(reason:String)=Reading(on=on,note=reason,unconfirmed=true)
+}
 private class Routine {
     val engine=Automation()
     var last:Boolean?=null
@@ -53,16 +62,22 @@ private class Routine {
 }
 class PanelApp:Application() {
     val scope=CoroutineScope(SupervisorJob()+Dispatchers.Main.immediate)
+    internal val updates by lazy { PanelUpdates(this,scope) }
     val config=MutableStateFlow(Config())
     val readings=MutableStateFlow(mapOf<String,Reading>())
     val face=MutableStateFlow<Boolean?>(null)
     val cameraNote=MutableStateFlow("未启用")
     val black=MutableStateFlow(false)
     val bambu by lazy { Bambu(this,scope) }
+    internal val photo by lazy { printerPhoto(resources) }
     private val vault by lazy { Vault(this) }
     private val routines=mutableMapOf<String,Routine>()
     private val intent get()=Intent(this,PresenceService::class.java)
     val foreground=MutableStateFlow(false)
+    // Android may start a replacement Activity before calling onStop on the old one.
+    internal val panelOwner=MutableStateFlow<Any?>(null)
+    private val printerIntent get()=Intent(this,PrinterService::class.java)
+    val monitoring=MutableStateFlow(false)
     var visible=false
     var asleep=false
     var touched=0L
@@ -74,6 +89,7 @@ class PanelApp:Application() {
     val authorized get()=policy.isAdminActive(admin)
     override fun onCreate() {
         super.onCreate()
+        scope.launch(Dispatchers.Default){photo}
         config.value=runCatching { vault.load() }.getOrElse { notice("本机密钥不可用，请重新配置");Config() }
         scope.launch {
             while(isActive){
@@ -95,29 +111,41 @@ class PanelApp:Application() {
         readings.value=readings.value.filterKeys { it in unchanged }
         config.value=next
         if(active) bambu.connect(next.printer)
+        if(next.printer!=old.printer)syncPrinterService()
         if(next.detect!=old.detect) sensor()
         return true
     }
-    fun resumePanel(){
+    internal fun syncPrinterService(fromSystem:Boolean=false){
+        if(!config.value.printer.ready)stopService(printerIntent)
+        else if((visible || fromSystem) && !monitoring.value)runCatching{startForegroundService(printerIntent)}
+            .onFailure{notice("系统未允许后台连接")}
+    }
+    fun resumePanel(owner:Any){
+        panelOwner.value=owner
         pendingStop?.cancel()
         visible=true; active=true; asleep=false; foreground.value=true
         touch()
         bambu.connect(config.value.printer)
+        syncPrinterService()
         sensor()
     }
-    fun leavePanel(){
+    fun leavePanel(owner:Any){
+        if(panelOwner.value!==owner)return
+        panelOwner.value=null
+        bambu.camera(false)
+        pendingStop?.cancel()
         visible=false; foreground.value=false
         pendingStop=scope.launch {
             delay(1400)
-            if(!visible && !asleep) {
-                active=false
-                stopService(intent)
-                bambu.disconnect()
-                face.value=null
-                black.value=false
-                cameraNote.value="已暂停"
-            }
+            if(!visible && !asleep)backgroundPolicy()
         }
+    }
+    internal fun backgroundPolicy(){
+        if(visible || asleep)return
+        active=monitoring.value || sensorActive
+        if(!monitoring.value)bambu.disconnect()
+        if(!sensorActive)face.value=null
+        black.value=false
     }
     fun touch(){ touched=now();black.value=false }
     fun sensor(){
@@ -131,6 +159,7 @@ class PanelApp:Application() {
         }
     }
     fun command(cmd:String,arg:String=""){
+        if(cmd=="ledctrl"){bambu.setLamp(arg=="on");return}
         scope.launch {
             runCatching { bambu.send(cmd,arg) }.onSuccess { notice("已发送，等待打印机反馈") }
                 .onFailure { notice("发送失败，请检查连接和打印状态") }
@@ -147,7 +176,7 @@ class PanelApp:Application() {
                 r.lastDesired=desired
             }
             if(readings.value[d.key]?.busy==true) return@forEach
-            if(desired!=null && desired!=r.last && now()>=r.retry) {
+            if(desired!=null && desired!=r.last && now()>=r.retry && readings.value[d.key]?.unconfirmed!=true) {
                 sync(d,desired,true)
             } else if(now()>=r.nextRead) sync(d)
         }
@@ -157,23 +186,34 @@ class PanelApp:Application() {
         if(d !in cfg.devices) return
         val r=routines.getOrPut(d.key){ Routine() }
         val old=readings.value[d.key]?:Reading()
-        if(old.busy) return
+        if(!automatic && value!=null && (!old.canToggle || old.on==value))return
+        val started=old.begin(value) ?: return
         if(!automatic && value!=null) r.last=r.lastDesired
         fun show(v:Reading) { readings.value=readings.value+(d.key to v) }
-        show(old.copy(busy=true))
+        show(started)
         scope.launch {
             val result=runCatching { withContext(Dispatchers.IO){
-                val on=operate(cfg,d,value)
-                if(value!=null && d.route!=Route.HA){
-                    delay(800)
-                    operate(cfg,d)
-                } else on
+                fun read()=if(d.route==Route.MI) Xiaomi(cfg.mi).state(d,null,fresh=true) else operate(cfg,d)
+                if(value==null){
+                    if(old.unconfirmed)read() else operate(cfg,d)
+                } else {
+                    val result=operate(cfg,d,value)
+                    val first=if(d.route==Route.HA)result else {
+                        delay(800)
+                        read()
+                    }
+                    if(first==value)first else {
+                        // A slow gateway may still report the pre-command state.
+                        delay(1200)
+                        read()
+                    }
+                }
             } }
             if(routines[d.key]!==r) return@launch
             r.nextRead=now()+if(d.route==Route.MI) 60000 else 20000
             result.onSuccess { state ->
                 if(value!=null && state!=value) {
-                    show(Reading(state,note="状态未同步"))
+                    show(Reading(state,note="设备仍为"+if(state)"开启" else "关闭"))
                     r.retry=now()+15000
                 } else {
                     if(automatic) r.last=value
@@ -182,7 +222,8 @@ class PanelApp:Application() {
                 }
             }.onFailure {
                 r.retry=now()+30000
-                show(Reading(note=it.explain()))
+                if(value!=null)r.nextRead=now()+2500
+                show(old.failed(it.explain()))
             }
         }
     }

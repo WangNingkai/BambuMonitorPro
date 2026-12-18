@@ -18,6 +18,7 @@ import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import java.io.File
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.*
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk=[36],qualifiers="zh-rCN-w860dp-h412dp-land-xxhdpi")
@@ -49,11 +50,46 @@ class OnePlusTest {
     @Test fun phonePanel()=render(2297,1080,"8t-")
 }
 
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk=[36],qualifiers="zh-rCN-w766dp-h360dp-land-xxhdpi")
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
+class UpdatePanelTest {
+    @Test fun panelUpdate()=render(2297,1080,"update-")
+}
+
 private fun render(w:Int,h:Int,prefix:String) {
+        val app=org.robolectric.RuntimeEnvironment.getApplication() as PanelApp
+        shadowOf(app.getSystemService(android.net.ConnectivityManager::class.java)).setActiveNetworkInfo(null)
+        if(prefix=="update-"){
+            val prefs=app.getSharedPreferences("github_updates",0)
+            runBlocking {
+                var requests=0
+                val gate=CompletableDeferred<Unit>()
+                val client=PanelUpdates(app,this){_,_-> requests++;gate.await();exampleUpdate() }
+                val auto=async{client.check(false)}
+                val user=async{client.check(true)}
+                yield()
+                gate.complete(Unit)
+                val info=auto.await().getOrThrow()!!
+                check(user.await().getOrThrow()==info && requests==1)
+                client.read(info)
+                check(!client.state.value.unread && client.check(true).getOrThrow()==info && requests==2)
+                check(!PanelUpdates(app,this).state.value.unread)
+                prefs.edit().clear().commit()
+            }
+            prefs.edit().putString("stable",exampleUpdate()).commit()
+        }
         val controller=Robolectric.buildActivity(MainActivity::class.java).setup()
         val activity=controller.get()
         val view=activity.window.decorView
-        fun frame(name:String) {
+        if(prefix=="8t-"){
+            val stale=Any()
+            activity.app.resumePanel(stale)
+            activity.app.resumePanel(activity.session)
+            activity.app.leavePanel(stale)
+            check(activity.app.panelOwner.value===activity.session && activity.app.foreground.value)
+        }
+        fun frame(name:String):Bitmap {
             shadowOf(Looper.getMainLooper()).idleFor(800,TimeUnit.MILLISECONDS)
             view.measure(View.MeasureSpec.makeMeasureSpec(w,View.MeasureSpec.EXACTLY),View.MeasureSpec.makeMeasureSpec(h,View.MeasureSpec.EXACTLY))
             view.layout(0,0,w,h)
@@ -65,10 +101,18 @@ private fun render(w:Int,h:Int,prefix:String) {
             val file=File("build/preview/$prefix$name.png")
             file.parentFile!!.mkdirs()
             file.outputStream().use{bitmap.compress(Bitmap.CompressFormat.PNG,100,it)}
+            return bitmap
         }
         check(activity.resources.configuration.orientation==android.content.res.Configuration.ORIENTATION_LANDSCAPE)
         frame("start")
         val root=(activity.findViewById<android.view.ViewGroup>(android.R.id.content).getChildAt(0) as android.view.ViewGroup).getChildAt(0) as ViewRootForTest
+        fun composeRoot(v:View):ViewRootForTest? {
+            if(v is ViewRootForTest)return v
+            if(v is android.view.ViewGroup)for(i in 0 until v.childCount){
+                composeRoot(v.getChildAt(i))?.let{return it}
+            }
+            return null
+        }
         fun nodes(node:SemanticsNode):List<SemanticsNode> = listOf(node)+node.children.flatMap{nodes(it)}
         fun click(text:String){
             val target=nodes(root.semanticsOwner.rootSemanticsNode).first {
@@ -79,12 +123,336 @@ private fun render(w:Int,h:Int,prefix:String) {
             view.requestLayout()
             view.invalidate()
         }
-        click("查看演示");frame("demo")
+        fun hasText(text:String)=nodes(root.semanticsOwner.rootSemanticsNode).any{
+            it.config.getOrNull(SemanticsProperties.Text)?.any{s->s.text==text}==true
+        }
+        fun checkUpdateRow(label:String){
+            val all=nodes(root.semanticsOwner.rootSemanticsNode)
+            val update=all.single{it.config.getOrNull(SemanticsProperties.Text)?.any{s->s.text==label}==true &&
+                it.config.contains(SemanticsActions.OnClick)}.boundsInRoot
+            val connection=all.first{it.config.getOrNull(SemanticsProperties.Text)?.any{s->
+                s.text=="保存并连接" || s.text=="手动输入 IP"}==true}.boundsInRoot
+            check(update.top>=connection.bottom && update.height>=48*activity.resources.displayMetrics.density &&
+                update.bottom<=h){"$label $update w=$w h=$h"}
+        }
+        fun checkRail(active:String){
+            val all=nodes(root.semanticsOwner.rootSemanticsNode)
+            check(all.none{it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains("文件")==true &&
+                it.config.contains(SemanticsProperties.Selected)})
+            for(label in listOf("首页","耗材","设备","智能","设置")){
+                check(!hasText(label))
+                val button=all.single{
+                    it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains(label)==true &&
+                        it.config.getOrNull(SemanticsActions.OnClick)!=null
+                }
+                check(button.config.getOrNull(SemanticsProperties.Selected)==(active==label))
+                val bounds=button.boundsInRoot
+                check(bounds.width>0 && bounds.height>0 && bounds.bottom<=h && bounds.left>=0)
+            }
+        }
+        fun checkPage(label:String){
+            check(listOf("3D 模拟","机内实况","设备外观","切片预览").none{hasText(it)})
+            check(nodes(root.semanticsOwner.rootSemanticsNode).any{
+                it.config.getOrNull(SemanticsProperties.TestTag)==label
+            })
+        }
+        fun badge(label:String)=nodes(root.semanticsOwner.rootSemanticsNode).any{
+            it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains(label)==true
+        }
+        fun openLiveFromHome(){
+            check(!badge("实时画面"))
+            click("首页");frame("live-home")
+            repeat(2){
+                if(nodes(root.semanticsOwner.rootSemanticsNode).none{
+                    it.config.getOrNull(SemanticsProperties.TestTag)=="机内实况"
+                }){
+                    click("下一画面");frame("live-next-$it")
+                }
+            }
+            checkPage("机内实况")
+            click("放大画面")
+        }
+        check(!badge("实时画面"))
+        if(prefix=="update-"){
+            val saved=app.config.value
+            app.config.value=saved.copy(detect=true)
+            app.cameraNote.value="有人"
+            frame("presence-update")
+            check(badge("有人") && !hasText("有人") && !badge("实时画面"))
+            app.config.value=saved
+            app.cameraNote.value="未启用"
+            check(hasText("有更新") && badge("首页有未读更新") && badge("设置有未读更新"))
+            check(org.robolectric.shadows.ShadowDialog.getLatestDialog()?.isShowing!=true)
+            click("有更新");frame("update-settings")
+            checkUpdateRow("发现更新 v1.5.0")
+            check(badge("更新详情未读") && badge("设置有未读更新"))
+            click("发现更新 v1.5.0");frame("update-read");check(!badge("实时画面"))
+            check(org.robolectric.shadows.ShadowDialog.getLatestDialog()?.isShowing!=true)
+            check(!badge("更新详情未读") && !badge("设置有未读更新"))
+            check(!hasText("忽略") && !hasText("跳过此版本") && hasText("下载安装"))
+            check(!PanelUpdates(app,app.scope).state.value.unread)
+            click("返回设置");frame("update-return")
+            click("首页");frame("after-update")
+            check(hasText("有更新") && !badge("首页有未读更新"))
+            controller.pause().stop().destroy()
+            return
+        }
+        click("智能");frame("devices");checkRail("智能");check(!badge("实时画面"))
+        check(hasText("添加设备") && hasText("添加") && !hasText("扫码连接米家"))
+        val devices=listOf(
+            Device(name="工作灯",route=Route.HA,rule=Rule.FACE),
+            Device(name="排风扇",route=Route.MI,rule=Rule.AMS,materials="ABS,ASA,PC,PA,PA-CF,PETG-CF,ABS-GF",delayMin=15),
+            Device(name="照明灯带",route=Route.LAN),
+            Device(name="辅助排风",route=Route.MI)
+        )
+        val original=activity.app.config.value
+        activity.app.readings.value=devices.mapIndexed{i,d->d.key to Reading(i%2==0,busy=true,note="")}.toMap()
+        activity.app.config.value=original.copy(devices=devices)
+        frame("smart")
+        check(!hasText("添加设备") && hasText("添加") && hasText("工作灯") && hasText("排风扇"))
+        val smart=nodes(root.semanticsOwner.rootSemanticsNode)
+        check(smart.any{(it.config.getOrNull(SemanticsProperties.HorizontalScrollAxisRange)?.maxValue?.invoke()?:0f)>0f})
+        if(prefix=="8t-"){
+            val overflow=smart.first{(it.config.getOrNull(SemanticsProperties.HorizontalScrollAxisRange)?.maxValue?.invoke()?:0f)>0f}
+            val range=overflow.config[SemanticsProperties.HorizontalScrollAxisRange]
+            check(overflow.config[SemanticsActions.ScrollBy].action!!.invoke(range.maxValue(),0f))
+            frame("smart-scroll")
+            check(range.value()>0f)
+            click("添加")
+            shadowOf(Looper.getMainLooper()).idleFor(400,TimeUnit.MILLISECONDS)
+            val sheet=checkNotNull(org.robolectric.shadows.ShadowDialog.getLatestDialog())
+            check(sheet.isShowing)
+            (sheet as androidx.activity.ComponentDialog).onBackPressedDispatcher.onBackPressed()
+            shadowOf(Looper.getMainLooper()).idleFor(400,TimeUnit.MILLISECONDS)
+            check(!sheet.isShowing)
+        }
+        click("首页")
+        activity.app.config.value=original
+        activity.app.readings.value=emptyMap()
+        frame("before-demo")
+        check(!badge("实时画面"))
+        if(prefix=="8t-" || prefix=="compact-"){
+            val previous=app.cameraNote.value
+            app.config.value=original.copy(detect=true)
+            val states=listOf("有人","无人","检测中","正在启动前摄","缺少相机权限","前摄无画面，联动已暂停")
+            states.forEachIndexed{index,note->
+                app.cameraNote.value=note
+                frame("presence-$index")
+                check(badge(note) && !hasText(note) && !badge("实时画面"))
+            }
+            app.config.value=original
+            frame("presence-disabled")
+            check(states.none{badge(it)})
+            app.cameraNote.value=previous
+        }
+        fun waitModel(){
+            repeat(30){
+                if(it%5==0) frame("loading-model")
+                shadowOf(Looper.getMainLooper()).idleFor(100,TimeUnit.MILLISECONDS)
+                if(nodes(root.semanticsOwner.rootSemanticsNode).any{
+                    it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains("三维打印模型")==true})return
+                Thread.sleep(100)
+            }
+            error("3D preview missing " + activity.app.foreground.value + nodes(root.semanticsOwner.rootSemanticsNode).flatMap{
+                listOfNotNull(it.config.getOrNull(SemanticsProperties.Text),it.config.getOrNull(SemanticsProperties.ContentDescription))
+            })
+        }
+        click("查看演示");waitModel();val homeFrame=frame("demo");checkRail("首页");checkPage("3D 模拟")
+        val density=activity.resources.displayMetrics.density
+        val speeds=mapOf("静音" to "50%","标准" to "100%","运动" to "124%","狂暴" to "166%")
+        fun checkSpeedButton(current:String,enabled:Boolean=true){
+            val button=nodes(root.semanticsOwner.rootSemanticsNode).single{
+                it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains(current)==true
+            }
+            val percent=speeds.getValue(current)
+            check(button.config[SemanticsProperties.Text].single().text==percent)
+            check(button.config.contains(SemanticsProperties.Disabled)!=enabled)
+            val text=nodes(root.semanticsOwner.unmergedRootSemanticsNode).single{
+                it.config.getOrNull(SemanticsProperties.Text)?.any{s->s.text==percent}==true
+            }
+            val layout=mutableListOf<androidx.compose.ui.text.TextLayoutResult>()
+            check(text.config[SemanticsActions.GetTextLayoutResult].action!!.invoke(layout))
+            check(!layout.first().hasVisualOverflow && text.boundsInRoot.height>0 && text.boundsInRoot.right<=button.boundsInRoot.right){
+                "$prefix clipped speed $percent"
+            }
+        }
+        fun checkSpeed(current:String,pick:String?){
+            checkSpeedButton(current)
+            click(current)
+            shadowOf(Looper.getMainLooper()).idleFor(350,TimeUnit.MILLISECONDS)
+            val dialog=checkNotNull(org.robolectric.shadows.ShadowDialog.getLatestDialog())
+            check(dialog.isShowing)
+            val owner=checkNotNull(composeRoot(dialog.window!!.decorView))
+            val panel=owner as View
+            fun layout(height:Int){
+                panel.measure(View.MeasureSpec.makeMeasureSpec(w,View.MeasureSpec.AT_MOST),
+                    View.MeasureSpec.makeMeasureSpec(height,View.MeasureSpec.AT_MOST))
+                panel.layout(0,0,panel.measuredWidth,panel.measuredHeight)
+            }
+            layout(h)
+            val content=nodes(owner.semanticsOwner.rootSemanticsNode)
+            val options=content.filter{it.config.contains(SemanticsProperties.Selected)}
+            check(options.size==4)
+            fun option(label:String)=options.single{it.config.getOrNull(SemanticsProperties.Text)?.any{s->s.text==label}==true}
+            speeds.forEach{(name,percent)->
+                val item=option(name)
+                check(item.config[SemanticsProperties.Selected]==(name==current))
+                check(item.config[SemanticsProperties.Text].any{it.text==percent})
+                val box=item.boundsInRoot
+                check(box.height>=48*density && box.bottom<=h && box.right<=w){"$prefix $name $box"}
+            }
+            check(option("静音").boundsInRoot.right<=option("标准").boundsInRoot.left)
+            check(option("标准").boundsInRoot.bottom<=option("狂暴").boundsInRoot.top)
+            val close=content.single{it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains("关闭")==true}
+            check(close.boundsInRoot.height>0 && close.boundsInRoot.right<=panel.width && close.config.contains(SemanticsActions.OnClick))
+            fun capture(suffix:String):Bitmap {
+                val shot=Bitmap.createBitmap(panel.width,panel.height,Bitmap.Config.ARGB_8888)
+                panel.draw(Canvas(shot))
+                File("build/preview/${prefix}speed$suffix.png").outputStream().use{shot.compress(Bitmap.CompressFormat.PNG,100,it)}
+                return shot
+            }
+            if(current=="标准" && pick!=null)capture("").recycle()
+            if(pick==null){
+                val full=capture("")
+                val shortHeight=(180*density).toInt()
+                val window=dialog.window!!
+                window.setLayout(w,shortHeight)
+                shadowOf(Looper.getMainLooper()).idleFor(100,TimeUnit.MILLISECONDS)
+                layout(shortHeight)
+                val scroll=nodes(owner.semanticsOwner.rootSemanticsNode).first{it.config.contains(SemanticsProperties.VerticalScrollAxisRange)}
+                val range=scroll.config[SemanticsProperties.VerticalScrollAxisRange]
+                check(range.maxValue()>0f)
+                check(scroll.config[SemanticsActions.ScrollBy].action!!.invoke(0f,range.maxValue()))
+                shadowOf(Looper.getMainLooper()).idleFor(500,TimeUnit.MILLISECONDS)
+                layout(shortHeight)
+                val scrolled=capture("-scroll")
+                check(range.value()==range.maxValue() && range.value()>0f)
+                // Compare the full bottom row with the unclipped dialog after scrolling.
+                check(scrolled.height==shortHeight)
+                val rowHeight=(88*density).toInt() // 56dp buttons, 18dp inset, 14dp margin
+                fun bottomRow(image:Bitmap)=IntArray(image.width*rowHeight).also {
+                    image.getPixels(it,0,image.width,0,image.height-rowHeight,image.width,rowHeight)
+                    image.recycle()
+                }
+                val actual=bottomRow(scrolled)
+                val expected=bottomRow(full)
+                // Rounded corners can differ by a few anti-aliased pixels at a new Y offset.
+                check(actual.size==expected.size && actual.indices.count{actual[it]!=expected[it]}<actual.size/1000) {
+                    "Bottom speed row clipped after scroll"
+                }
+                window.setLayout(w,h)
+                shadowOf(Looper.getMainLooper()).idleFor(100,TimeUnit.MILLISECONDS)
+                layout(h)
+            }
+            val target=if(pick==null)nodes(owner.semanticsOwner.rootSemanticsNode).single{
+                it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains("关闭")==true
+            } else option(pick)
+            check(target.config[SemanticsActions.OnClick].action!!.invoke())
+            shadowOf(Looper.getMainLooper()).idleFor(350,TimeUnit.MILLISECONDS)
+            check(!dialog.isShowing && badge(pick?:current))
+        }
+        checkSpeed("标准","狂暴")
+        frame("speed-home")
+        checkSpeed("狂暴","标准")
+        if(prefix=="8t-"){
+            frame("speed-standard")
+            checkSpeed("标准","静音")
+            frame("speed-silent")
+            checkSpeed("静音","运动")
+            frame("speed-sport")
+            checkSpeed("运动","标准")
+            frame("speed-restored")
+            checkSpeed("标准",null)
+        }
+        val railRight=nodes(root.semanticsOwner.rootSemanticsNode).single{
+            it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains("首页")==true &&
+                it.config.contains(SemanticsProperties.Selected)
+        }.boundsInRoot.right.toInt()
+        // Compare visible ink, not the padded touch target. The fullscreen pane has no rail.
+        fun headerInk(bitmap:Bitmap,start:Int):Pair<Int,Float>{
+            var left=w
+            var top=h
+            var bottom=0
+            for(y in 0 until (44*density).toInt())for(x in start until start+(39*density).toInt()){
+                val pixel=bitmap.getPixel(x,y)
+                if(android.graphics.Color.red(pixel)>198 && android.graphics.Color.blue(pixel)>198){
+                    left=minOf(left,x);top=minOf(top,y);bottom=maxOf(bottom,y)
+                }
+            }
+            check(left<w)
+            return (left-start) to (top+bottom)/2f
+        }
+        val heading=headerInk(homeFrame,railRight)
+        fun checkBackPosition(bitmap:Bitmap,start:Int=railRight){
+            val arrow=headerInk(bitmap,start)
+            check(kotlin.math.abs(arrow.first-heading.first)<=density &&
+                kotlin.math.abs(arrow.second-heading.second)<=density){"$prefix P1S $heading arrow $arrow"}
+        }
+        check(!hasText(sample.wifi) && hasText("打印中"))
+        check(hasText("314 / 460") && !hasText("314 / 460 层"))
+        val labels=nodes(root.semanticsOwner.unmergedRootSemanticsNode)
+        for(label in listOf("喷嘴","热床","腔温","AMS")){
+            val node=labels.first{it.config.getOrNull(SemanticsProperties.Text)?.any{s->s.text==label}==true}
+            val layout=mutableListOf<androidx.compose.ui.text.TextLayoutResult>()
+            check(node.config[SemanticsActions.GetTextLayoutResult].action!!.invoke(layout))
+            check(!layout.first().isLineEllipsized(0)){"$prefix truncated $label"}
+        }
+        check(!hasText("26°"))
         val snapshot=nodes(root.semanticsOwner.rootSemanticsNode)
-        for (label in listOf("暂停","工作灯","排风扇","AMS","热床","喷嘴","68%")){
-            val bounds=snapshot.firstOrNull{it.config.getOrNull(SemanticsProperties.Text)?.any{s->s.text==label}==true}?.boundsInRoot
+        for (label in listOf("暂停","工作灯","排风扇","AMS","热床","喷嘴","腔温","38°","PLA","68%")){
+            val bounds=snapshot.firstOrNull{it.config.getOrNull(SemanticsProperties.Text)?.any{s->s.text==label}==true ||
+                it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains(label)==true}?.boundsInRoot
                 ?: error("missing $label ($prefix) " + snapshot.mapNotNull{it.config.getOrNull(SemanticsProperties.Text)})
             check(bounds.height>0 && bounds.width>0 && bounds.right<=w && bounds.bottom<=h){"不可见 $label ($prefix)"}
+        }
+        if(prefix=="8t-"){
+            fun checkArt(label:String){
+                check(nodes(root.semanticsOwner.rootSemanticsNode).any{
+                    it.config.getOrNull(SemanticsProperties.StateDescription)==label &&
+                        it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains("P1S 与 AMS 外观")==true
+                })
+            }
+            fun checkFullscreen(){
+                val actions=nodes(root.semanticsOwner.rootSemanticsNode).filter{
+                    it.config.getOrNull(SemanticsActions.OnClick)!=null
+                }
+                val back=actions.single{
+                    it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains("返回工作台")==true
+                }.boundsInRoot
+                check(back.left>=0 && back.top>=0 && back.right<w*.2f && back.bottom<h*.25f)
+                check(actions.none{it.boundsInRoot.width>w*.8f && it.boundsInRoot.height>h*.8f})
+            }
+            click("放大画面");waitModel();checkBackPosition(frame("model-full"),0);checkFullscreen();checkPage("3D 模拟")
+            check(hasText("拖动旋转 · 双指缩放"))
+            click("返回工作台");waitModel();frame("model-return")
+            check(!hasText("暂停") && !hasText("标准") && !hasText("停止"))
+            click("下一画面");frame("demo-camera");checkPage("机内实况")
+            click("放大画面");frame("camera-full");checkFullscreen();checkPage("机内实况")
+            click("返回工作台");frame("camera-return");checkPage("机内实况")
+            click("下一画面");frame("demo-art");checkPage("设备外观")
+            click("下一画面");waitModel();frame("demo-cycle");checkPage("3D 模拟")
+            click("上一画面");frame("demo-art")
+            checkArt("腔灯已开")
+            click("放大画面");val lit=frame("printer-on");checkArt("腔灯已开");checkFullscreen();checkPage("设备外观")
+            click("腔灯");frame("printer-transition");checkArt("腔灯已关")
+            click("返回工作台");frame("demo-off");checkArt("腔灯已关")
+            click("放大画面");val dark=frame("printer-off");checkArt("腔灯已关")
+            fun gain(x:Int,y:Int):Int{
+                val scale=h*.92f/1350
+                val px=(w*.5f+(x-466)*scale).toInt()
+                val py=(h*.5f+(y-675)*scale).toInt()
+                return android.graphics.Color.green(lit.getPixel(px,py))-android.graphics.Color.green(dark.getPixel(px,py))
+            }
+            check(gain(157,675)>50 && gain(335,880)>20 && gain(330,1090)>20)
+            // The fan hub, recessed intake and back-left seam must remain distinct.
+            // A uniform boost in exposure passes the lamp test but loses these details.
+            check(gain(206,895)-gain(247,894)>35)
+            check(gain(314,955)-gain(278,960)>22)
+            check(gain(274,955)-gain(278,960)>20)
+            check(gain(735,805)==0 && gain(370,122)==0 && gain(606,897)==0)
+            lit.recycle();dark.recycle()
+            click("腔灯");frame("printer-relit");checkArt("腔灯已开")
+            click("返回工作台");frame("demo-relit");checkArt("腔灯已开")
         }
         fun machine(){
             click("设备");frame("machine")
@@ -100,28 +468,142 @@ private fun render(w:Int,h:Int,prefix:String) {
             })
             click("腔灯");frame("lamp-on")
         }
+        val filesButton=nodes(root.semanticsOwner.rootSemanticsNode).single{
+            it.config.getOrNull(SemanticsActions.OnClick)!=null &&
+                it.config.getOrNull(SemanticsProperties.Text)?.any{s->s.text=="文件"}==true
+        }
+        check(filesButton.boundsInRoot.top<h*.15f && filesButton.boundsInRoot.left>w*.45f)
+        click("文件");checkBackPosition(frame("file-root"));checkRail("首页");check(!badge("实时画面"))
+        val fileHeader=nodes(root.semanticsOwner.rootSemanticsNode)
+        val backArrow=fileHeader.single{
+            it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains("返回首页")==true &&
+                it.config.contains(SemanticsActions.OnClick)
+        }.boundsInRoot
+        val fileTitle=fileHeader.first{it.config.getOrNull(SemanticsProperties.Text)?.any{s->s.text=="机内文件"}==true}.boundsInRoot
+        check(backArrow.right<=fileTitle.left && backArrow.center.y in fileTitle.top..fileTitle.bottom)
+        check(hasText("机内文件") && !hasText("文件"))
+        click("缓存 / cache");checkBackPosition(frame("file-cache"))
+        check(hasText("存储卡/cache"))
+        click("返回目录");frame("file-root-return")
+        check(hasText("存储卡"))
+        click("返回首页");frame("file-home");checkRail("首页")
+        check(hasText("文件") && !hasText("机内文件"))
         if(prefix.isNotEmpty() && prefix!="8t-"){
             machine()
+            click("退出演示");frame("exit")
+            click("设置");frame("settings");check(!badge("实时画面"))
+            checkUpdateRow("检查更新")
             controller.pause().stop().destroy()
             return
         }
-        click("暂停");frame("paused")
-        click("继续");frame("resumed")
+        click("暂停");frame("paused");checkSpeedButton("标准",enabled=false)
+        click("继续");frame("resumed");checkSpeedButton("标准")
         click("文件");frame("files")
-        click("折叠支架.gcode.3mf");frame("plate")
-        click("下一盘");frame("plate2")
+        check(hasText("3 个文件") && hasText("搜索"))
+        click("折叠支架.gcode.3mf");waitModel();checkBackPosition(frame("plate"))
+        click("下一盘");waitModel();frame("plate2")
         check(nodes(root.semanticsOwner.rootSemanticsNode).any{it.config.getOrNull(SemanticsProperties.Text)?.any{s->s.text=="第 2 盘"}==true})
         activity.onBackPressedDispatcher.onBackPressed();frame("return-files")
-        click("耗材");frame("ams")
+        check(hasText("折叠支架.gcode.3mf") && !hasText("正在读取目录…"))
+        click("耗材");frame("ams");check(!badge("实时画面"))
+        check(hasText("湿度 32%") && hasText("温度 26°"))
+        check(hasText("68%") && hasText("≈680 g") && hasText("≈360 g"))
+        if(prefix=="8t-"){
+            click("编辑A1余量")
+            shadowOf(Looper.getMainLooper()).idleFor(400,TimeUnit.MILLISECONDS)
+            val sheet=checkNotNull(org.robolectric.shadows.ShadowDialog.getLatestDialog())
+            check(sheet.isShowing)
+            val editor=checkNotNull(composeRoot(sheet.window!!.decorView))
+            val form=nodes(editor.semanticsOwner.rootSemanticsNode)
+            val fields=form.filter{it.config.contains(SemanticsActions.SetText)}
+            check(fields.size==2)
+            check(fields.last().config[SemanticsActions.SetText].action!!.invoke(androidx.compose.ui.text.AnnotatedString("250")))
+            shadowOf(Looper.getMainLooper()).idleFor(350,TimeUnit.MILLISECONDS)
+            val saveButton=nodes(editor.semanticsOwner.rootSemanticsNode).single{
+                it.config.getOrNull(SemanticsProperties.Text)?.any{s->s.text=="本机保存"}==true &&
+                    it.config.contains(SemanticsActions.OnClick)
+            }
+            check(saveButton.config[SemanticsActions.OnClick].action!!.invoke())
+            frame("stock-edited")
+            check(hasText("250 g") && hasText("25%"))
+        }
         machine()
-        click("实时画面");frame("video")
+        openLiveFromHome();frame("video");checkPage("机内实况")
         activity.onBackPressedDispatcher.onBackPressed();frame("home")
         click("退出演示");frame("exit")
         if(prefix=="8t-"){
             val printer=activity.app.bambu
-            printer.status.value=Link(sample.copy(state="FINISH",nozzle=28.0,bed=27.0,nozzleTarget=0,bedTarget=0),
+            printer.status.value=Link(sample.copy(state="FINISH",progress=100,left=0,layer=sample.layers,nozzle=28.0,bed=27.0,nozzleTarget=0,bedTarget=0),
                 online=true,at=now())
+            fun checkStats(){
+                // The clickable footer merges both labels into one accessibility node.
+                val all=nodes(root.semanticsOwner.unmergedRootSemanticsNode)
+                fun bounds(text:String)=all.first{it.config.getOrNull(SemanticsProperties.Text)?.any{s->
+                    s.text==text}==true}.boundsInRoot
+                val bar=all.single{it.config.contains(SemanticsProperties.ProgressBarRangeInfo)}.boundsInRoot
+                val a=bounds("完成时间")
+                val b=bounds("打印耗时")
+                check(kotlin.math.abs(a.top-b.top)<density)
+                check(kotlin.math.abs(b.center.x-a.center.x-bar.width/2)<density){"$a $b $bar"}
+                // Use the visible 10dp track, excluding the enlarged semantics hit area.
+                val halfTrack=5*density
+                val percent=bounds("100%")
+                check(bar.center.y-halfTrack>=percent.bottom && bar.center.y+halfTrack<a.top && b.right<bar.right){
+                    "$percent $bar $a $b"
+                }
+            }
+            val withTemps=printer.status.value
+            printer.status.value=withTemps.copy(report=withTemps.report.copy(chamberTemp=null,amsTemps=emptyMap()))
+            frame("no-enclosure")
+            check(!hasText("腔温") && hasText("PLA") && !hasText("26°"))
+            printer.status.value=withTemps.copy(report=withTemps.report.copy(chamberTemp=null,tray=255))
+            frame("ams-only")
+            check(!hasText("腔温") && hasText("–") && !hasText("26°"))
+            val longName=withTemps.report.slots.map{if(it.number==0)it.copy(type="PETG-CF") else it}
+            printer.status.value=withTemps.copy(report=withTemps.report.copy(slots=longName))
+            frame("ams-long-type");check(hasText("PETG-CF") && !hasText("26°"))
+            printer.status.value=withTemps
+            frame("finished-unknown");checkStats()
+            check(hasText("未记录") && hasText("完成时间") && hasText("打印耗时"))
+            val end=java.time.LocalDate.now().atTime(6,42).atZone(java.time.ZoneId.systemDefault()).toInstant().toEpochMilli()
+            val done=printer.status.value
+            printer.status.value=done.copy(report=done.report.copy(timing=PrintTiming(end-5_700_000L,end)),at=now())
+            val savedConfig=app.config.value
+            val previousNote=app.cameraNote.value
+            app.config.value=savedConfig.copy(detect=true)
+            app.cameraNote.value="有人"
+            frame("finished-home");checkStats()
+            check(badge("有人") && !badge("实时画面"))
+            app.cameraNote.value="无人"
+            frame("finished-away")
+            check(badge("无人") && !badge("实时画面"))
+            app.config.value=savedConfig
+            app.cameraNote.value=previousNote
+            check(hasText("06:42") && hasText("1小时35分"))
+            check(hasText("460 / 460") && !hasText("460 / 460 层"))
+            check(!hasText("选择文件打印") && hasText("文件") && hasText("已完成"))
             click("设备");frame("idle-machine")
+            fun checkLamp(checked:Boolean,locked:Boolean) {
+                val node=nodes(root.semanticsOwner.rootSemanticsNode).single {
+                    it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains("腔灯")==true
+                }
+                check(node.config.contains(SemanticsProperties.Disabled)==locked)
+                check(node.config[SemanticsProperties.ToggleableState]==if(checked)
+                    androidx.compose.ui.state.ToggleableState.On else androidx.compose.ui.state.ToggleableState.Off)
+            }
+            checkLamp(true,false)
+            val pending=printer.status.value.startLamp(false)!!.copy(lampRequest=LampRequest(false,now()))
+            printer.status.value=pending
+            frame("pending-lamp")
+            checkLamp(false,true)
+            openLiveFromHome();frame("pending-full");checkLamp(false,true)
+            activity.onBackPressedDispatcher.onBackPressed();frame("pending-home");checkLamp(false,true)
+            val sentAt=checkNotNull(pending.lampRequest).sentAt
+            printer.status.value=pending.receive(pending.report,true,sentAt+1500)
+            frame("pending-home-old-report");checkLamp(false,true)
+            click("设备");frame("pending-return");checkLamp(false,true)
+            printer.status.value=printer.status.value.receive(pending.report.copy(light=false),false,sentAt+2400)
+            frame("lamp-confirmed");checkLamp(false,false)
             fun enabled(label:String):Boolean {
                 val n=nodes(root.semanticsOwner.rootSemanticsNode).first {
                     it.config.getOrNull(SemanticsActions.OnClick)!=null &&
@@ -135,13 +617,6 @@ private fun render(w:Int,h:Int,prefix:String) {
                 shadowOf(Looper.getMainLooper()).idleFor(350,TimeUnit.MILLISECONDS)
                 val dialog=checkNotNull(org.robolectric.shadows.ShadowDialog.getLatestDialog())
                 check(dialog.isShowing)
-                fun composeRoot(v:View):ViewRootForTest? {
-                    if(v is ViewRootForTest)return v
-                    if(v is android.view.ViewGroup)for(i in 0 until v.childCount){
-                        composeRoot(v.getChildAt(i))?.let{return it}
-                    }
-                    return null
-                }
                 val dialogRoot=checkNotNull(composeRoot(dialog.window!!.decorView))
                 val buttons=nodes(dialogRoot.semanticsOwner.rootSemanticsNode).filter {
                     it.config.getOrNull(SemanticsActions.OnClick)!=null
@@ -155,6 +630,17 @@ private fun render(w:Int,h:Int,prefix:String) {
                 check(!dialog.isShowing)
             }
             click("耗材");frame("idle-ams")
+            val single=printer.status.value
+            val two=single.report.copy(slots=single.report.slots+Spool(4,"PLA","EEB164"),
+                amsHumidity=single.report.amsHumidity+(1 to AmsHumidity(level=3)),amsTemps=single.report.amsTemps+(1 to 31.0))
+            printer.status.value=single.copy(report=two,at=now())
+            frame("ams-two");click("B");frame("ams-level")
+            check(hasText("湿度 3 级") && !hasText("湿度 32%") && hasText("温度 31°") && !hasText("温度 26°"))
+            printer.status.value=single.copy(report=two.copy(amsHumidity=emptyMap()),at=now())
+            frame("ams-without-humidity")
+            check(!hasText("湿度 3 级") && !hasText("湿度 32%"))
+            printer.status.value=single.copy(at=now())
+            frame("ams-restored")
             checkTransfer("A3","确认进料")
             checkTransfer("A1","确认退料")
             click("设备");frame("after-cancel")
@@ -164,9 +650,63 @@ private fun render(w:Int,h:Int,prefix:String) {
             printer.manualUntil.value=0L
             printer.status.value=Link()
         }
-        click("米家");frame("devices")
+        click("智能");frame("devices");checkRail("智能");check(!badge("实时画面"))
         click("首页");frame("home")
-        click("连接打印机");frame("settings")
+        click("连接打印机");frame("settings");check(!badge("实时画面"))
+        checkUpdateRow("检查更新")
+        check(hasText("v${BuildConfig.VERSION_NAME}"))
+        check(hasText("离开后自动息屏"))
+        check(!hasText("后台保持打印连接"))
+        // A test image with only one eligible launcher can already resolve HOME to this app.
+        check(hasText("系统设置") && (hasText("设为桌面") xor hasText("更换桌面")))
+        check(hasText("工作台桌面")==hasText("更换桌面"))
+        if(prefix=="8t-"){
+            val receiver=MonitorRestoreReceiver()
+            val system=shadowOf(app)
+            while(system.nextStartedService!=null)Unit
+            receiver.onReceive(app,android.content.Intent(android.content.Intent.ACTION_BOOT_COMPLETED))
+            check(system.nextStartedService==null)
+            val saved=app.config.value
+            app.config.value=saved.copy(printer=Printer("192.168.1.23","DEMO12345678901","12345678"))
+            receiver.onReceive(app,android.content.Intent(android.content.Intent.ACTION_MAIN))
+            check(system.nextStartedService==null)
+            for(action in listOf(android.content.Intent.ACTION_BOOT_COMPLETED,android.content.Intent.ACTION_MY_PACKAGE_REPLACED)){
+                receiver.onReceive(app,android.content.Intent(action))
+                check(system.nextStartedService?.component?.className==PrinterService::class.java.name)
+                check(system.nextStartedService==null)
+            }
+            app.monitoring.value=true
+            receiver.onReceive(app,android.content.Intent(android.content.Intent.ACTION_BOOT_COMPLETED))
+            check(system.nextStartedService==null)
+            frame("settings-paired")
+            checkUpdateRow("检查更新")
+            check(!hasText("后台保持打印连接"))
+            check(!hasText("后台监听未启动，请检查系统后台运行权限。"))
+            app.monitoring.value=false
+            frame("settings-restricted")
+            check(hasText("后台监听未启动，请检查系统后台运行权限。"))
+            app.config.value=saved
+            frame("settings-restored")
+        }
+        check(nodes(root.semanticsOwner.rootSemanticsNode).none{
+            it.config.getOrNull(SemanticsProperties.Text)?.any{s->s.text.contains("最低亮度")}==true
+        })
+        val beforeHelp=activity.app.config.value
+        click("前摄人在检测说明")
+        shadowOf(Looper.getMainLooper()).idleFor(400,TimeUnit.MILLISECONDS)
+        val help=checkNotNull(org.robolectric.shadows.ShadowDialog.getLatestDialog())
+        check(help.isShowing)
+        (help as androidx.activity.ComponentDialog).onBackPressedDispatcher.onBackPressed()
+        shadowOf(Looper.getMainLooper()).idleFor(400,TimeUnit.MILLISECONDS)
+        check(!help.isShowing && activity.app.config.value==beforeHelp)
+        for(label in listOf("5 秒","30 秒","1 分钟","5 分钟")){
+            val option=nodes(root.semanticsOwner.rootSemanticsNode).single {
+                it.config.getOrNull(SemanticsProperties.Text)?.any{s->s.text==label}==true &&
+                    it.config.contains(SemanticsActions.OnClick)
+            }
+            check(option.config[SemanticsProperties.Selected]==(label=="30 秒"))
+            check(option.boundsInRoot.height>=48*activity.resources.displayMetrics.density && option.boundsInRoot.bottom<=h)
+        }
         fun visible(label:String) = nodes(root.semanticsOwner.rootSemanticsNode).firstOrNull {
             it.config.getOrNull(SemanticsProperties.Text)?.any{s->s.text==label}==true
         }?.boundsInRoot
@@ -182,5 +722,10 @@ private fun render(w:Int,h:Int,prefix:String) {
             it.config.getOrNull(SemanticsProperties.Text)?.any{s->s.text=="保存并连接"}==true
         }.boundsInRoot
         check(save.height >= 50 * activity.resources.displayMetrics.density && save.bottom <= h) { "连接按钮显示不完整 $save" }
+        if(prefix=="8t-"){
+            controller.newIntent(android.content.Intent(android.content.Intent.ACTION_MAIN).addCategory(android.content.Intent.CATEGORY_HOME))
+            frame("launcher-return")
+            checkRail("首页")
+        }
         controller.pause().stop().destroy()
 }

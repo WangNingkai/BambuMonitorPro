@@ -97,6 +97,12 @@ class MiEnvelope(secret:String,nonce:ByteArray) {
         return parts.joinToString("&").toByteArray().digest("SHA-1").b64()
     }
 }
+internal fun cloudRequest(d:Device,value:Boolean?,fresh:Boolean):JSONObject =
+    json("params" to JSONArray().put(property(d,value))).apply {
+        // After a write ask the device, not the cloud cache, for its actual state.
+        if(fresh && value==null)put("datasource",2)
+    }
+
 class Xiaomi(session:String) {
     private val auth=if(session.isNotBlank()) JSONObject(session) else throw DeviceError("请先扫码连接米家")
     private fun call(path:String,data:JSONObject):Any {
@@ -152,9 +158,9 @@ class Xiaomi(session:String) {
             Device(name=it.optString("name"),id=it.getString("did"),model=it.optString("model"),route=Route.MI)
         }.sortedBy { it.name }
     }
-    fun state(d:Device,value:Boolean?):Boolean {
+    fun state(d:Device,value:Boolean?,fresh:Boolean=false):Boolean {
         val path=if(value==null) "/miotspec/prop/get" else "/miotspec/prop/set"
-        val result=call(path,json("params" to JSONArray().put(property(d,value)))) as JSONArray
+        val result=call(path,cloudRequest(d,value,fresh)) as JSONArray
         return readResult(result,value)
     }
 }

@@ -6,6 +6,10 @@ import android.graphics.BitmapFactory
 import android.os.SystemClock
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import org.eclipse.paho.client.mqttv3.*
 import org.eclipse.paho.client.mqttv3.persist.MemoryPersistence
 import org.json.JSONObject
@@ -21,7 +25,45 @@ import java.util.concurrent.atomic.AtomicInteger
 import javax.net.ssl.*
 
 fun now()=SystemClock.elapsedRealtime()
-data class Link(val report:Report=Report(),val online:Boolean=false,val message:String="尚未连接",val at:Long=0)
+data class LampRequest(val target:Boolean, val sentAt:Long=Long.MAX_VALUE, val verifyAt:Long?=null) {
+    // Old snapshots can arrive during actuation, including the first pushall reply.
+    // A contrary value only settles the switch after a timeout and a fresh read.
+    fun confirmed(light:Boolean?,receivedAt:Long):Boolean {
+        if(light==null || receivedAt<sentAt)return false
+        return light==target || (verifyAt!=null && receivedAt>=verifyAt)
+    }
+}
+data class FanRequest(val target:Int,val sentAt:Long=Long.MAX_VALUE,val verifyAt:Long?=null){
+    fun confirmed(actual:Int?,at:Long):Boolean {
+        if(actual==null || at<sentAt)return false
+        // The legacy 15-step reading may be half a step off the requested percentage.
+        return actual==target || (actual>0 && target>0 && kotlin.math.abs(actual-target)<=4) ||
+            (verifyAt!=null && at>=verifyAt)
+    }
+}
+
+data class Link(val report:Report=Report(),val online:Boolean=false,val message:String="尚未连接",val at:Long=0,
+                val lampRequest:LampRequest?=null,val fanRequests:Map<Int,FanRequest> = emptyMap()) {
+    fun shownFan(index:Int)=fanRequests[index]?.target ?: report.fans[index]
+    internal fun setFan(index:Int,expected:FanRequest?,next:FanRequest?):Link {
+        if(fanRequests[index]!==expected)return this
+        return copy(fanRequests=if(next==null)fanRequests-index else fanRequests+(index to next))
+    }
+    val lamp:Reading get()=Reading(report.light,busy=lampRequest!=null,note="",
+        pending=lampRequest?.target)
+    internal fun startLamp(target:Boolean):Link? {
+        if(!online || lampRequest!=null || report.light==null || report.light==target)return null
+        return copy(lampRequest=LampRequest(target))
+    }
+    // Only a new, explicit lamp value counts. Other P1S deltas retain the previous value.
+    internal fun receive(next:Report,light:Boolean?,receivedAt:Long,fanUpdate:List<Int?> = emptyList()):Link {
+        val pending=lampRequest?.takeUnless { it.confirmed(light,receivedAt) }
+        val fans=if(fanRequests.isEmpty())fanRequests else fanRequests.filterNot { (index,request)->
+            request.confirmed(fanUpdate.getOrNull(index),receivedAt)
+        }
+        return Link(next,true,"已连接",receivedAt,pending,fans)
+    }
+}
 data class Frame(val bitmap:Bitmap?=null,val note:String="连接相机中")
 
 object Commands {
@@ -62,7 +104,16 @@ object Commands {
 
 class Bambu(private val context:Context,private val scope:CoroutineScope) {
     val status=MutableStateFlow(Link())
+    internal val directories=DirectoryCache()
     val frame=MutableStateFlow(Frame())
+    internal val sourceLock=Mutex()
+    private val stockPrefs=context.getSharedPreferences("ams_inventory",0)
+    @Volatile internal var stock:FilamentBook?=null
+        private set
+    private var pendingUsage:Job?=null
+    private var nextAttempt=0L
+    private var lastUsageRun=-1L
+    private val records=context.getSharedPreferences("print_times",0)
     private val pins=context.getSharedPreferences("printer_certs",0)
     @Volatile private var current: MqttClient?=null
     @Volatile private var printer=Printer()
@@ -98,6 +149,8 @@ class Bambu(private val context:Context,private val scope:CoroutineScope) {
     }
     fun disconnect(){
         generation++;worker?.cancel();worker=null; current=null; camera(false)
+        pendingUsage?.cancel();pendingUsage=null;nextAttempt=0L;stock=null
+        directories.clear()
         status.value=Link()
     }
     fun connect(c:Printer){
@@ -106,6 +159,11 @@ class Bambu(private val context:Context,private val scope:CoroutineScope) {
         printer=c
         if(!c.ready) return
         val g=generation
+        val source=fingerprint(c.serial.uppercase())
+        val book=FilamentBook(stockPrefs.getString(source,null)){json->
+            if(g==generation)stockPrefs.edit().putString(source,json).apply()
+        }
+        stock=book
         worker=scope.launch(Dispatchers.IO) {
             var wait=2L
             while(isActive && g==generation) {
@@ -113,7 +171,11 @@ class Bambu(private val context:Context,private val scope:CoroutineScope) {
                 client.timeToWait=10000
                 var last=0L
                 var report=Report()
-                val inbox=kotlinx.coroutines.channels.Channel<JSONObject>(128)
+                val key=fingerprint(c.serial.uppercase())
+                val tracker=PrintTracker(records.getString(key,null),System.currentTimeMillis()){ value->
+                    if(g==generation)records.edit().putString(key,value).apply()
+                }
+                val inbox=kotlinx.coroutines.channels.Channel<Pair<JSONObject,Long>>(128)
                 fun update(v:Link){
                     if(g!=generation)return
                     // Keep the last readings on screen through transient reconnects,
@@ -127,8 +189,9 @@ class Bambu(private val context:Context,private val scope:CoroutineScope) {
                         override fun deliveryComplete(token:IMqttDeliveryToken?){}
                         override fun messageArrived(topic:String,msg:MqttMessage) {
                             val p=runCatching { JSONObject(String(msg.payload)).optJSONObject("print") }.getOrNull() ?: return
-                            if(p.optString("command")=="push_status" || p.has("gcode_state") || p.has("ams")) {
-                                if(inbox.trySend(p).isFailure) inbox.close()
+                            if(p.optString("command")=="push_status" || p.has("gcode_state") || p.has("ams") || p.has("lights_report") || p.has("home_flag") || p.has("fan_gear") ||
+                                p.has("chamber_temper") || p.optJSONObject("device")?.has("ctc")==true) {
+                                if(inbox.trySend(p to now()).isFailure) inbox.close()
                             } else if((p.optString("result").equals("fail",true) || p.optInt("reason",0)!=0) && g==generation) {
                                 (context as PanelApp).notice("指令被拒绝，请检查局域网控制权限")
                             }
@@ -142,7 +205,7 @@ class Bambu(private val context:Context,private val scope:CoroutineScope) {
                     client.subscribe("device/${c.serial}/report",0)
                     if(g!=generation) break
                     current=client
-                    update(Link(message="等待打印机上报"))
+                    update(Link(message="正在获取数据"))
                     var asked=0L
                     val start=now()
                     while(isActive && client.isConnected) {
@@ -151,9 +214,26 @@ class Bambu(private val context:Context,private val scope:CoroutineScope) {
                         }
                         val entry=withTimeoutOrNull(1000){ inbox.receiveCatching() }
                         if(entry?.isClosed==true) break
-                        entry?.getOrNull()?.let {
-                            report=report.merge(it);last=now();wait=2
-                            update(Link(report,true,"已连接",last))
+                        entry?.getOrNull()?.let { (delta,receivedAt)->
+                            val fanUpdate=delta.fanReadings()
+                            val next=report.merge(delta,fanUpdate,p1s=c.serial.startsWith("01P",true))
+                            val at=System.currentTimeMillis()-(now()-receivedAt)
+                            val timing=tracker.update(next,delta,at,last!=0L && receivedAt-last in 0L..12_000L)
+                            report=next.copy(timing=timing)
+                            last=receivedAt;wait=2
+                            val light=delta.chamberLight()
+                            if(g==generation)synchronized(book){
+                                book.observe(report,receivedAt)
+                                val decorated=book.decorate(report)
+                                status.update { old -> if(g==generation)old.receive(decorated,light,receivedAt,fanUpdate) else old }
+                                if(book.runId()!=lastUsageRun){
+                                    pendingUsage?.cancel()
+                                    lastUsageRun=book.runId()
+                                    nextAttempt=0
+                                }
+                                if(book.needsUsage() && now()>=nextAttempt && pendingUsage?.isActive!=true)
+                                    retrieveUsage(book,report.modelKey(),c)
+                            }
                         }
                         if(now()-(if(last==0L) start else last)>35000) break
                     }
@@ -180,6 +260,44 @@ class Bambu(private val context:Context,private val scope:CoroutineScope) {
     private fun publish(client:MqttClient,c:Printer,cmd:String,arg:String){
         client.publish("device/${c.serial}/request",Commands.make(cmd,arg).toByteArray(),0,false)
     }
+    // Claim before launching IO. All three entry points share the same lock.
+    internal fun setLamp(target:Boolean) {
+        val client=current ?: return
+        val device=printer
+        val requested:Link
+        while(true){
+            val old=status.value
+            val next=old.startLamp(target) ?: return
+            if(old.staleBlock(now())!=null){
+                (context as PanelApp).notice("打印机状态已过期，请稍后重试")
+                return
+            }
+            if(status.compareAndSet(old,next)){requested=next;break}
+        }
+        scope.launch(Dispatchers.IO) {
+            val claim=checkNotNull(requested.lampRequest)
+            if(current!==client || status.value.lampRequest!==claim)return@launch
+            // A fast report can arrive before the blocking publish returns.
+            val sent=claim.copy(sentAt=now())
+            status.update{ if(it.lampRequest===claim)it.copy(lampRequest=sent) else it }
+            if(current!==client || status.value.lampRequest!==sent)return@launch
+            val ok=runCatching{publish(client,device,"ledctrl",if(target)"on" else "off")}.isSuccess
+            if(ok){
+                delay(1400)
+                if(current!==client || status.value.lampRequest!==sent)return@launch
+                runCatching{publish(client,device,"pushall","")}
+                delay((sent.sentAt+6000-now()).coerceAtLeast(0L))
+            }
+            if(current!==client || status.value.lampRequest!==sent)return@launch
+            // Keep the target visible and locked during verification. Never retry the write.
+            val verifying=sent.copy(verifyAt=now())
+            status.update{ if(it.lampRequest===sent)it.copy(lampRequest=verifying) else it }
+            while(current===client && status.value.lampRequest===verifying){
+                runCatching{publish(client,device,"pushall","")}
+                delay(12000)
+            }
+        }
+    }
     suspend fun send(cmd:String,arg:String)=withContext(Dispatchers.IO) {
         val c=printer
         val client=checkNotNull(current)
@@ -192,6 +310,31 @@ class Bambu(private val context:Context,private val scope:CoroutineScope) {
         }
         publish(client,c,cmd,arg)
     }
+    private val lastAxisQuery=java.util.concurrent.atomic.AtomicLong(-5000L)
+    internal fun refreshAxes(){
+        val session=current ?: return
+        val device=printer
+        val last=lastAxisQuery.get()
+        val t=now()
+        if(!status.value.online || t-last<4000 || !lastAxisQuery.compareAndSet(last,t))return
+        scope.launch(Dispatchers.IO){
+            if(session===current)runCatching{publish(session,device,"pushall","")}
+        }
+    }
+    private fun verifyFan(session:MqttClient,device:Printer,index:Int,sent:FanRequest){
+        scope.launch(Dispatchers.IO){
+            delay(1400)
+            if(session!==current || status.value.fanRequests[index]!==sent)return@launch
+            runCatching{publish(session,device,"pushall","")}
+            delay((sent.sentAt+6000-now()).coerceAtLeast(0L))
+            val verifying=sent.copy(verifyAt=now())
+            status.update{it.setFan(index,sent,verifying)}
+            while(session===current && status.value.fanRequests[index]===verifying){
+                runCatching{publish(session,device,"pushall","")}
+                delay(12000)
+            }
+        }
+    }
     internal val manualUntil=MutableStateFlow(0L)
     private val sending=java.util.concurrent.atomic.AtomicBoolean(false)
     internal suspend fun operate(action:Manual) {
@@ -199,7 +342,14 @@ class Bambu(private val context:Context,private val scope:CoroutineScope) {
         val device=printer
         val requested=now()
         if(!sending.compareAndSet(false,true))throw DeviceError("上一条指令正在发送")
+        val index=(action as? Manual.Fan)?.channel?.minus(1)
+        var fan=if(action is Manual.Fan)FanRequest(action.percent) else null
         try {
+            // Claim on the UI thread before the sheet clears its slider draft.
+            if(index!=null){
+                status.update{if(current===session)it.setFan(index,null,fan) else it}
+                if(status.value.fanRequests[index]!==fan)throw DeviceError("风速尚未确认")
+            }
             withContext(Dispatchers.IO) {
                 val link=status.value
                 val time=now()
@@ -210,8 +360,92 @@ class Bambu(private val context:Context,private val scope:CoroutineScope) {
                 if(time<manualUntil.value)throw DeviceError("请等待上一次操作完成")
                 (link.staleBlock(time) ?: action.blocked(link.report))?.let{throw DeviceError(it)}
                 val packet=action.packet(link.report,Commands.next())
+                if(index!=null){
+                    val claim=checkNotNull(fan)
+                    val sent=claim.copy(sentAt=now())
+                    status.update{it.setFan(index,claim,sent)}
+                    fan=sent
+                    if(current!==session || status.value.fanRequests[index]!==sent)throw DeviceError("连接状态变化，请重新操作")
+                }
                 manualUntil.value=time+action.holdMs
                 session.publish("device/${device.serial}/request",packet.toByteArray(),0,false)
+                if(index!=null)verifyFan(session,device,index,checkNotNull(fan))
+                if(action===Manual.Home)scope.launch(Dispatchers.IO){
+                    for(wait in listOf(10000L,15000L,5000L)){
+                        delay(wait)
+                        if(current!==session)return@launch
+                        refreshAxes()
+                    }
+                }
+            }
+        }catch(e:Exception){
+            if(index!=null)status.update{it.setFan(index,fan,null)}
+            throw e
+        }finally{sending.set(false)}
+    }
+    private fun retrieveUsage(book:FilamentBook,key:ModelKey,device:Printer){
+        val id=book.runId()
+        nextAttempt=now()+60_000
+        pendingUsage=scope.launch(Dispatchers.IO){
+            delay(2200)
+            try{
+                sourceLock.withLock {
+                    if(stock!==book || book.runId()!=id || !book.needsUsage() || printer!=device)return@withLock
+                    val card=SdCard(device,tls(device,990))
+                    (context as PanelApp).withPlate(card,key){file,plate->
+                        attachUsage(book,id,key,measureUsage(file,plate))
+                        ModelPreview()
+                    }
+                }
+            }catch(e:CancellationException){throw e}catch(_:Exception){ /* Retry while the same print is active. */ }
+        }
+    }
+    internal fun attachUsage(book:FilamentBook,id:Long,key:ModelKey,usage:List<Portion>){
+        synchronized(book){
+            val currentReport=status.value.report
+            val active=currentReport.modelKey()
+            if(book!==stock || book.runId()!=id ||
+                active.plate!=null && active.plate!=key.plate ||
+                active.name.isNotBlank() && key.name.isNotBlank() && active.name!=key.name)return
+            book.attach(id,usage,currentReport)
+            status.update{if(stock===book)it.copy(report=book.decorate(it.report)) else it}
+        }
+    }
+    internal fun calibrate(book:FilamentBook?,spool:Spool,value:Stock?){
+        if(book==null)throw DeviceError("请先连接打印机")
+        synchronized(book){
+            val link=status.value
+            val live=link.report.slots.find{it.number==spool.number}
+            if(stock!==book || !link.online || live?.stockKey!=spool.stockKey || !link.report.hasReel(spool.number))
+                throw DeviceError("料卷已变化，请重新选择")
+            book.set(live,value)
+            status.update{if(stock===book)it.copy(report=book.decorate(it.report)) else it}
+        }
+    }
+    internal suspend fun writeWeight(book:FilamentBook?,spool:Spool,total:Int,left:Int){
+        val session=current ?: throw DeviceError("请先连接打印机")
+        val device=printer
+        if(book==null || !sending.compareAndSet(false,true))throw DeviceError("请等待上一条指令完成")
+        try{
+            withContext(Dispatchers.IO){
+                val link=status.value
+                val t=now()
+                if(book!==stock || session!==current || !session.isConnected || !(context as PanelApp).visible ||
+                    context.black.value || link.controlBlock(t)!=null || t<manualUntil.value)
+                    throw DeviceError("请等待设备空闲并确认连接")
+                val payload=weightPacket(link.report,spool,total,left,Commands.next())
+                manualUntil.value=t+2000
+                session.publish("device/${device.serial}/request",payload.toByteArray(),0,false)
+                delay(500)
+                if(session===current)runCatching{publish(session,device,"pushall","")}
+                val answer=withTimeoutOrNull(8000){
+                    status.first {v->
+                        v.online && v.at>t && v.report.slots.any{it.number==spool.number && it.stockKey==spool.stockKey &&
+                            it.capacity==total && it.grams==left}
+                    }
+                }
+                if(answer==null || session!==current)throw DeviceError("未收到设备克数确认，可重新读取或改为本机管理")
+                calibrate(book,spool,null)
             }
         }finally{sending.set(false)}
     }
@@ -221,7 +455,7 @@ class Bambu(private val context:Context,private val scope:CoroutineScope) {
             throw DeviceError("请先连接 P1S")
         return SdCard(p,tls(p,990))
     }
-    internal suspend fun startPrint(plan:PrintPlan,expected:Printer)=withContext(Dispatchers.IO){
+    internal suspend fun startPrint(plan:PrintPlan,expected:Printer,usage:List<Portion>)=withContext(Dispatchers.IO){
         val session=current ?: throw DeviceError("请先连接打印机")
         if(expected!=printer || !sending.compareAndSet(false,true))throw DeviceError("连接或操作状态变化，请重试")
         try{
@@ -238,6 +472,7 @@ class Bambu(private val context:Context,private val scope:CoroutineScope) {
             val payload=plan.packet(link.report,Commands.next())
             manualUntil.value=t+30000L
             session.publish("device/${expected.serial}/request",payload.toByteArray(),0,false)
+            stock?.let{book->synchronized(book){if(printer==expected && session===current)book.planned(plan,usage,t)}}
         }finally{sending.set(false)}
     }
     fun camera(show:Boolean){

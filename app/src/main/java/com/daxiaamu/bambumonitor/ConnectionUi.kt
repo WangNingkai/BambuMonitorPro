@@ -31,9 +31,9 @@ import kotlinx.coroutines.*
             val channels=PrinterDiscovery.listen(ctx){ p->
                 val old=printers.indexOfFirst { it.ip==p.ip && it.model==p.model }
                 if(old<0)printers.add(p) else if(p.sn.isNotBlank())printers[old]=p
-                note=if(printers.any{it.compatible})"核对 IP 后，点选你的 P1S" else "已发现其他机型，正在继续查找 P1S…"
+                note=if(printers.any{it.compatible})"核对 IP 后，点选你的 P1S" else "已发现其他机型，可点选接入耗材管理"
             }
-            if(printers.isNotEmpty() && printers.none{it.compatible})note="只发现其他机型。请检查 P1S 的网络，或用 IP 连接。"
+            if(printers.isNotEmpty() && printers.none{it.compatible})note="可接入兼容拓竹协议的打印机管理耗材。其他机型不开放 P1S 点动和文件打印。"
             if(printers.isEmpty())note=when {
                 channels.any{it.bambu>0}->"收到了拓竹公告，但设备信息不完整或地址不符。请用 IP 连接。"
                 channels.take(2).any{!it.listening}->"部分监听端口不可用。请关闭其他打印机应用，或用 IP 连接。"
@@ -49,11 +49,11 @@ import kotlinx.coroutines.*
         Txt(note,18,if(printers.isEmpty())Muted else Mint,true,lines=3)
         if(checking) LinearProgressIndicator(Modifier.fillMaxWidth())
         printers.sortedByDescending { it.compatible }.forEach { p->
-            Column(Modifier.fillMaxWidth().clickable(enabled=p.compatible){choose(p)}.padding(vertical=6.dp)){
+            Column(Modifier.fillMaxWidth().clickable{choose(p)}.padding(vertical=6.dp)){
                 if(p.compatible){
                     Txt("P1S    ${p.ip}   ›",20,Mint,true)
                     if(p.label!="P1S")Txt(p.label,16,White)
-                }else Txt("${p.modelName}    ${p.ip}   ·   非 P1S",17,Muted,true)
+                }else Txt("${p.modelName}    ${p.ip}   ·   耗材管理",17,Muted,true)
             }
             HorizontalDivider(color=Line)
         }

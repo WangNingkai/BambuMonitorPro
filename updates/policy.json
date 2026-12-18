@@ -1,0 +1,4 @@
+{
+  "stable": {"maxForcedVersionCode": 0, "policyRevision": 0, "reason": "首次接入，全部为可选更新"},
+  "beta": {"maxForcedVersionCode": 0, "policyRevision": 0, "reason": "首次接入，全部为可选更新"}
+}

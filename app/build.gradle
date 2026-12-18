@@ -8,8 +8,8 @@ android {
         applicationId 'com.daxiaamu.bambumonitor'
         minSdk 26
         targetSdk 35
-        versionCode 11
-        versionName "1.4.3"
+        versionCode 45
+        versionName "1.4.37"
     }
     if (project.hasProperty('landscape')) {
         sourceSets.test.kotlin.srcDir 'src/landscape'
@@ -21,13 +21,17 @@ android {
             }
         }
     }
-    buildFeatures { compose true }
+    buildFeatures { compose true; buildConfig true }
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17
         targetCompatibility JavaVersion.VERSION_17
     }
     packaging { jniLibs { useLegacyPackaging = true } }
 }
+
+def updateHosts = ['api.github.com','raw.githubusercontent.com','cdn.jsdelivr.net','fastly.jsdelivr.net','gcore.jsdelivr.net','cdn.statically.io']
+if (updateHosts.toSet().size() < 5) throw new GradleException("Insufficient update sources")
+android.defaultConfig.buildConfigField 'String', 'UPDATE_HOSTS', '"' + updateHosts.join(',') + '"'
 
 dependencies {
     compileOnly 'io.github.libxposed:api:102.0.0'
@@ -51,16 +55,17 @@ dependencies {
 // The Windows Java launcher reads @argfiles using the system code page.
 // Keep the test runner usable with a non-ASCII Gradle cache path.
 // Isolate the Compose frame clock and Robolectric's native display for each screen size.
-def runners = [checkPanel: ['PanelTest']]
+def runners = [checkPanel: ['PanelTest','UpdateTest','FilamentTest']]
 if (project.hasProperty('landscape')) {
     runners.checkPanel += 'LandscapeTest'
     runners.checkCompact = ['CompactTest']
     runners.checkOnePlus = ['OnePlusTest']
+    runners.checkUpdatePanel = ['UpdatePanelTest']
     runners.checkTablet = ['TabletTest']
 }
 runners.each { taskName, suites ->
 tasks.register(taskName, Exec) {
-    if (taskName == 'checkPanel' && project.hasProperty('landscape')) dependsOn('checkCompact','checkTablet','checkOnePlus')
+    if (taskName == 'checkPanel' && project.hasProperty('landscape')) dependsOn('checkCompact','checkTablet','checkOnePlus','checkUpdatePanel')
     def unit = tasks.named('testDebugUnitTest').get()
     dependsOn unit.classpath, unit.testClassesDirs
     def argsFile = layout.buildDirectory.file("${taskName}-junit.args").get().asFile

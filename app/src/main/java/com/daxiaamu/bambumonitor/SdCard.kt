@@ -8,7 +8,7 @@ import kotlin.coroutines.coroutineContext
 import kotlinx.coroutines.*
 
 internal data class CardItem(val path:String,val folder:Boolean,val size:Long,val stamp:String=""){
-    val name get()=path.substringAfterLast('/')
+    val name=path.substringAfterLast('/')
     val raw get()=name.endsWith(".gcode",true)
     val printable get()=!folder && (raw || name.endsWith(".3mf",true))
     val parent get()=path.substringBeforeLast('/').ifEmpty{"/"}
@@ -20,13 +20,21 @@ internal object Listing {
     private val unix=Regex("""^([d-])\S+\s+\d+\s+\S+\s+\S+\s+(\d+)\s+(\S+\s+\d+\s+\S+)\s+(.+)$""")
     private val dos=Regex("""^(\d\d-\d\d-\d+\s+\S+)\s+(<DIR>|\d+)\s+(.+)$""")
     private val mlsd=Regex("""^((?:\w+=[^;]*;)+) (.+)$""")
-    fun parse(dir:String,data:String):List<CardItem>{
-        require(safe(dir))
-        var valid=0
-        val rows=data.lineSequence().mapNotNull{line->
+    // Keep the decoder alive across FTPS reads. A packet can split a CRLF or
+    // any byte of a Chinese file name. Only complete lines reach this parser.
+    private class Parser(private val dir:String){
+        init { require(safe(dir)) }
+        val rows=ArrayList<CardItem>()
+        private val seen=HashSet<String>()
+        private var valid=false
+        private var unrecognised=false
+        fun accept(line:String){
+            if(line.isBlank() || line.trimStart().startsWith("total "))return
+            unrecognised=true
+            if(line.length>4096)return
             val a=unix.matchEntire(line)?.groupValues
-            val b=dos.matchEntire(line)?.groupValues
-            val c=mlsd.matchEntire(line)?.groupValues
+            val b=if(a==null)dos.matchEntire(line)?.groupValues else null
+            val c=if(a==null && b==null)mlsd.matchEntire(line)?.groupValues else null
             val folder:Boolean
             val name:String
             val bytes:Long
@@ -36,18 +44,50 @@ internal object Listing {
                 b!=null->{folder=b[2]=="<DIR>";name=b[3];bytes=b[2].toLongOrNull()?:0;stamp=b[1]}
                 c!=null->{
                     val facts=c[1].split(';').associate{it.substringBefore('=').lowercase() to it.substringAfter('=')}
-                    if(facts["type"] !in listOf("dir","file"))return@mapNotNull null
+                    if(facts["type"] !in listOf("dir","file"))return
                     folder=facts["type"]=="dir";name=c[2];bytes=facts["size"]?.toLongOrNull()?:-1;stamp=facts["modify"].orEmpty()
                 }
-                else->return@mapNotNull null
+                else->return
             }
-            valid++
+            valid=true
+            if('/' in name || name.startsWith('.') || '\uFFFD' in name)return
             val path=dir.trimEnd('/')+"/"+name
-            if('/' in name || name.startsWith('.') || '\uFFFD' in name || !safe(path))return@mapNotNull null
-            CardItem(path,folder,bytes,stamp).takeIf{folder || it.printable}
-        }.distinctBy{it.path}.toList()
-        if(valid==0 && data.isNotBlank() && !data.trim().startsWith("total "))throw DeviceError("无法识别存储卡目录格式")
-        return rows.sortedWith(compareBy<CardItem>{if(it.name.equals("cache",true)&&it.folder)0 else if(it.folder)2 else 1}
+            val item=CardItem(path,folder,bytes,stamp)
+            if((folder || item.printable) && safe(path) && seen.add(path))rows.add(item)
+        }
+        fun finish():List<CardItem>{
+            if(!valid && unrecognised)throw DeviceError("无法识别存储卡目录格式")
+            return rows
+        }
+    }
+
+    suspend fun read(dir:String,input:InputStream,onPartial:(suspend (List<CardItem>)->Unit)?=null):List<CardItem>{
+        val parser=Parser(dir)
+        val reader=input.bufferedReader(Charsets.UTF_8)
+        var published=0
+        var last=0L
+        while(true){
+            coroutineContext.ensureActive()
+            val line=reader.readLine()?:break
+            parser.accept(line)
+            if(onPartial!=null && parser.rows.size>published){
+                val time=System.nanoTime()
+                if(published==0 || parser.rows.size==8 || time-last>=100_000_000L){
+                    onPartial(parser.rows.toList())
+                    published=parser.rows.size
+                    last=time
+                }
+            }
+        }
+        val rows=parser.finish()
+        if(onPartial!=null && published<rows.size)onPartial(rows.toList())
+        return rows
+    }
+
+    fun parse(dir:String,data:String):List<CardItem>{
+        val parser=Parser(dir)
+        data.lineSequence().forEach(parser::accept)
+        return parser.finish().sortedWith(compareBy<CardItem>{if(it.name.equals("cache",true)&&it.folder)0 else if(it.folder)2 else 1}
             .thenBy{it.name.lowercase()})
     }
     fun passive(reply:String):Int{
@@ -59,10 +99,23 @@ internal object Listing {
     }
 }
 
+// Enforce the byte limit before decoding names or writing a partial download.
+internal class CardInput(private val source:InputStream,private val limit:Long):InputStream(){
+    var count=0L
+        private set
+    private fun track(n:Int){
+        if(n>0)count+=n
+        if(count>limit)throw DeviceError("文件或目录过大")
+    }
+    override fun read():Int=source.read().also{if(it>=0)track(1)}
+    override fun read(bytes:ByteArray,offset:Int,length:Int):Int=
+        source.read(bytes,offset,length).also(::track)
+}
+
 // Implicit FTPS. Only LIST and RETR are supported, and the passive socket always
 // connects back to the paired printer. Reuse the control channel TLS session cache.
 internal class SdCard(private val printer:Printer,private val factory:SSLSocketFactory){
-    private fun tcp(port:Int)=Socket().apply{
+    private fun Socket.tcp(port:Int)=apply{
         try{soTimeout=15000;connect(InetSocketAddress(printer.ip,port),6500)}
         catch(e:Exception){close();throw e}
     }
@@ -70,11 +123,23 @@ internal class SdCard(private val printer:Printer,private val factory:SSLSocketF
         soTimeout=15000
         if("TLSv1.2" in supportedProtocols)enabledProtocols=arrayOf("TLSv1.2")
     }
-    private suspend fun transfer(path:String,dir:Boolean,out:OutputStream,limit:Long,progress:(Long)->Unit){
+    private suspend fun transfer(path:String,dir:Boolean,limit:Long,consume:suspend(CardInput)->Unit)=coroutineScope{
         require(printer.ready && Listing.safe(path))
+        // When a row is opened mid-LIST, close both underlying sockets promptly
+        // instead of waiting for a blocking handshake or read timeout.
+        val base=Socket()
+        val raw=Socket()
+        try{
+            async { exchange(base,raw,path,dir,limit,consume) }.await()
+        }finally{
+            runCatching{raw.close()}
+            runCatching{base.close()}
+        }
+    }
+    private suspend fun exchange(base:Socket,raw:Socket,path:String,dir:Boolean,limit:Long,consume:suspend(CardInput)->Unit){
         var stage="连接存储卡"
         try{
-            tcp(990).use{base->secure(base).use{control->
+            secure(base.tcp(990)).use{control->
                 control.startHandshake()
                 val input=control.inputStream.bufferedReader()
                 val output=control.outputStream.bufferedWriter()
@@ -104,56 +169,59 @@ internal class SdCard(private val printer:Printer,private val factory:SSLSocketF
                 command("PBSZ 0",200);command("PROT P",200);command("TYPE I",200)
                 stage=if(dir)"读取目录" else "读取切片"
                 val port=Listing.passive(command("PASV",227))
-                tcp(port).use{raw->
+                raw.tcp(port).use{
                     command((if(dir)"LIST " else "RETR ")+path,125,150)
                     secure(raw).use{data->
                         data.startHandshake()
-                        val buf=ByteArray(65536)
-                        var total=0L
-                        val stream=data.inputStream
-                        while(true){
-                            coroutineContext.ensureActive()
-                            val n=stream.read(buf)
-                            if(n<0)break
-                            total+=n
-                            if(total>limit)throw DeviceError("文件或目录过大")
-                            out.write(buf,0,n)
-                            progress(total)
-                        }
+                        consume(CardInput(data.inputStream,limit))
                     }
                 }
                 reply(226,250)
-            }}
+            }
         }catch(e:SSLException){throw DeviceError("$stage 的加密连接失败，请核对设备证书和 FTPS 支持")}
         catch(e:java.net.SocketTimeoutException){throw DeviceError("$stage 超时，请重试")}
         catch(e:IOException){throw DeviceError("$stage 失败，请检查网络、存储卡和局域网访问权限")}
     }
-    suspend fun list(dir:String):List<CardItem> = withContext(Dispatchers.IO){
-        val data=ByteArrayOutputStream()
-        transfer(dir,true,data,4L*1024*1024){}
-        Listing.parse(dir,data.toString("UTF-8"))
+    suspend fun list(dir:String,onPartial:(suspend (List<CardItem>)->Unit)?=null):List<CardItem> = withContext(Dispatchers.IO){
+        var rows=emptyList<CardItem>()
+        transfer(dir,true,4L*1024*1024){rows=Listing.read(dir,it,onPartial)}
+        // Only commit this result after the server's final 226/250 reply.
+        rows
     }
-    suspend fun inspect(item:CardItem,cache:File,progress:(Long)->Unit):List<Plate> = withContext(Dispatchers.IO){
+    // The caller owns the temporary file until the selected plate changes or the view closes.
+    suspend fun download(item:CardItem,file:File,progress:(Long)->Unit):List<Plate> = withContext(Dispatchers.IO){
         require(item.printable && Listing.safe(item.path))
-        if(item.raw)return@withContext listOf(Plate(0))
-        val limit=minOf(512L*1024*1024,cache.usableSpace/2)
+        val limit=minOf(if(item.raw)PREVIEW_BYTES else 512L*1024*1024,file.parentFile!!.usableSpace/2)
         if(item.size>limit || item.size<=0)throw DeviceError("文件过大、为空或手机空间不足")
-        val file=File.createTempFile("slice-",".tmp",cache)
-        try{
-            file.outputStream().buffered().use{transfer(item.path,false,it,item.size,progress)}
-            if(file.length()!=item.size)throw DeviceError("文件大小已变化，请刷新列表")
-            ensureActive()
-            Slices.read(file)
-        }finally{file.delete()}
+        file.outputStream().buffered().use{out->
+            transfer(item.path,false,item.size){stream->
+                val buf=ByteArray(65536)
+                while(true){
+                    coroutineContext.ensureActive()
+                    val n=stream.read(buf)
+                    if(n<0)break
+                    out.write(buf,0,n)
+                    progress(stream.count)
+                }
+            }
+        }
+        if(file.length()!=item.size)throw DeviceError("文件大小已变化，请刷新列表")
+        ensureActive()
+        if(item.raw)listOf(Plate(0)) else Slices.read(file)
     }
 }
+private val spaces=Regex("\\s+")
+private val numericDate=Regex("""\d{14}(\.\d+)?""")
+private val mlsdFormat=java.time.format.DateTimeFormatter.ofPattern("uuuuMMddHHmmss")
+private val dosFormat=java.time.format.DateTimeFormatter.ofPattern("MM-dd-yy hh:mma",java.util.Locale.US)
+private val months=listOf("jan","feb","mar","apr","may","jun","jul","aug","sep","oct","nov","dec")
 internal fun CardItem.fileDate(today:java.time.LocalDate):java.time.LocalDateTime?=runCatching{
-    val fields=stamp.trim().split(Regex("\\s+"))
+    if(stamp.isBlank())return@runCatching null
+    val fields=stamp.trim().split(spaces)
     when {
-        stamp.matches(Regex("""\d{14}(\.\d+)?"""))->java.time.LocalDateTime.parse(stamp.take(14),
-            java.time.format.DateTimeFormatter.ofPattern("uuuuMMddHHmmss"))
+        numericDate.matches(stamp)->java.time.LocalDateTime.parse(stamp.take(14),mlsdFormat)
         fields.size==3->{
-            val month=listOf("jan","feb","mar","apr","may","jun","jul","aug","sep","oct","nov","dec").indexOf(fields[0].lowercase())+1
+            val month=months.indexOf(fields[0].lowercase())+1
             val day=fields[1].toInt()
             val time=fields[2]
             if(':' in time){
@@ -161,13 +229,12 @@ internal fun CardItem.fileDate(today:java.time.LocalDate):java.time.LocalDateTim
                 java.time.LocalDateTime.of(year,month,day,time.substringBefore(':').toInt(),time.substringAfter(':').toInt())
             }else java.time.LocalDate.of(time.toInt(),month,day).atStartOfDay()
         }
-        else->java.time.LocalDateTime.parse(stamp,java.time.format.DateTimeFormatter.ofPattern("MM-dd-yy hh:mma",java.util.Locale.US))
+        else->java.time.LocalDateTime.parse(stamp,dosFormat)
     }
 }.getOrNull()
 
 internal fun cardRows(files:List<CardItem>,query:String,recent:Boolean,today:java.time.LocalDate=java.time.LocalDate.now()):List<CardItem>{
-    val dates=if(recent)files.associate{it.path to it.fileDate(today)}else emptyMap()
-    return files.filter{it.name.contains(query.trim(),true)}
-        .sortedWith(compareBy<CardItem>{when{it.folder && it.name.equals("cache",true)->0;it.folder->1;else->2}}
-            .thenByDescending{dates[it.path]}.thenBy{it.name.lowercase()})
+    val term=query.trim()
+    val matches=if(term.isEmpty())files else files.filter{it.name.contains(term,true)}
+    return DirectorySnapshot.complete(matches,today).rows(recent)
 }

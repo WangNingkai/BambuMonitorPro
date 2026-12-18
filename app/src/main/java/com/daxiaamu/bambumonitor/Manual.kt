@@ -20,8 +20,19 @@ internal val Report.manualBlock:String? get()=when {
     else->null
 }
 
+// Bambu Studio DevAxis treats a zero *whole field* differently from zero XYZ bits.
+// Keep manual confirmation for firmware with no per-axis information.
+internal val Report.noAxisFeedback get()=homeFlag==0L && homeBits==0
+internal val Report.axisStatus:String get(){
+    val bits=homeBits ?: return "未收到回零状态"
+    if(noAxisFeedback)return "点动前请确认已回零"
+    if(bits==7)return "XYZ 已回零"
+    val missing="XYZ".filterIndexed{i,_->bits and (1 shl i)==0}
+    return "$missing 未回零"
+}
+
 internal sealed class Manual(val label:String,val holdMs:Long=1500) {
-    class Move(val axis:Char,val step:Int):Manual(
+    class Move(val axis:Char,val step:Int,val confirmedHome:Boolean=false):Manual(
         (when(axis){'Z'->if(step<0)"热床上升" else "热床下降";else->"$axis"+if(step>0)"+" else "−"})+" ${distance(abs(step))} mm",950) {
         init { require(axis in "XYZ" && abs(step) in listOf(1,10,100)) }
     }
@@ -40,6 +51,7 @@ internal sealed class Manual(val label:String,val holdMs:Long=1500) {
         init{ require(to==255 || to in 0..15) }
     }
     val confirmLabel:String get()=when(this){
+        is Move -> if(confirmedHome)"已回零，确认移动" else "确认执行"
         is Change -> if(to==255)"确认退料" else "确认进料"
         else -> "确认执行"
     }
@@ -50,7 +62,12 @@ internal sealed class Manual(val label:String,val holdMs:Long=1500) {
             if(this is Heat && target==0)return "打印中不能关闭热床"
         }else r.manualBlock?.let { return it }
         return when(this){
-            is Move -> if(((r.homeBits?:0) and (1 shl "XYZ".indexOf(axis)))==0)"请先回零，等待轴状态更新" else null
+            is Move -> when{
+                r.noAxisFeedback && confirmedHome -> null
+                r.homeBits==null || r.noAxisFeedback -> r.axisStatus
+                r.homeBits and (1 shl "XYZ".indexOf(axis))==0 -> "$axis 轴未回零，请先回零"
+                else -> null
+            }
             is Feed -> when {
                 slot!=r.tray->"料槽已变化，请重新确认"
                 r.nozzle==null || r.nozzle<r.minExtrude->"喷嘴需达到 ${r.minExtrude}°C"

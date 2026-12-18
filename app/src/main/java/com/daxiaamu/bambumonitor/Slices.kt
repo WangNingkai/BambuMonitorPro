@@ -7,7 +7,7 @@ import org.w3c.dom.Element
 import org.json.JSONArray
 import org.json.JSONObject
 
-internal data class Material(val index:Int,val type:String,val color:String)
+internal data class Material(val index:Int,val type:String,val color:String,val grams:Double?=null)
 internal data class Plate(val number:Int,val materials:List<Material> = emptyList(),
     val slots:Int=0,val model:String="",val nozzle:String="",val seconds:Int=0,
     val thumb:ByteArray?=null,val md5:String=""){
@@ -54,10 +54,11 @@ internal object Slices {
             val props=plate?.props().orEmpty()
             val materials=plate?.tags("filament").orEmpty().map{f->
                 val id=f.getAttribute("id").toIntOrNull()?.takeIf{it in 1..64}?:throw DeviceError("未知的耗材编号")
-                Material(id,f.getAttribute("type").take(28),f.getAttribute("color").removePrefix("#").take(6))
+                Material(id,f.getAttribute("type").take(28),f.getAttribute("color").removePrefix("#").take(6),
+                    f.getAttribute("used_g").toDoubleOrNull()?.takeIf{it>0 && it<=100000})
             }.distinctBy{it.index}.sortedBy{it.index}
-            val thumb=part("Metadata/plate_${n}_small.png",minOf(512000,budget))?:
-                part("Metadata/plate_$n.png",minOf(1024000,budget))
+            val thumb=part("Metadata/plate_$n.png",minOf(1024000,budget))?:
+                part("Metadata/plate_${n}_small.png",minOf(512000,budget))
             budget-=thumb?.size?:0
             val md5=part("Metadata/plate_$n.gcode.md5",96)?.toString(Charsets.US_ASCII)?.trim()
                 ?.takeIf{it.matches(Regex("[A-Fa-f0-9]{32}"))}.orEmpty()

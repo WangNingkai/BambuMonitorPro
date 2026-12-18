@@ -14,7 +14,7 @@ $private=Join-Path $PSScriptRoot '.private'
 New-Item -Force -ItemType Directory $private | Out-Null
 $store=Join-Path $private 'panel.p12'
 $file=Join-Path $private 'password.txt'
-$apk=Join-Path $PSScriptRoot 'BambuMonitorPro-1.4.3.apk'
+$apk=Join-Path $PSScriptRoot 'BambuMonitorPro-1.4.37.apk'
 if (!(Test-Path $store) -and !(Test-Path $file)) {
     $bytes=New-Object byte[] 36
     [System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)

@@ -17,22 +17,22 @@ import androidx.compose.ui.unit.*
 import kotlinx.coroutines.delay
 import kotlin.math.roundToInt
 
-@Composable internal fun ChamberSwitch(r:Report,online:Boolean,send:(String,String)->Unit,mod:Modifier=Modifier){
-    var waiting by remember(r.light,online){mutableStateOf(false)}
-    LaunchedEffect(waiting){if(waiting){delay(5000);waiting=false}}
-    val can=online && !waiting && r.light!=null
-    Row(mod.height(46.dp).toggleable(value=r.light==true,enabled=can,role=Role.Switch){
-        waiting=true
+@Composable internal fun ChamberSwitch(lamp:Reading,online:Boolean,send:(String,String)->Unit,mod:Modifier=Modifier){
+    val can=online && lamp.canToggle
+    val on=lamp.displayed==true
+    Row(mod.height(46.dp).toggleable(value=on,enabled=can,role=Role.Switch){
         send("ledctrl",if(it)"on" else "off")
     }.semantics{contentDescription="腔灯"},verticalAlignment=Alignment.CenterVertically,
         horizontalArrangement=Arrangement.spacedBy(6.dp)){
-        Glyph(Icons.Rounded.Lightbulb,if(r.light==true)Amber else Muted,25)
-        Switch(checked=r.light==true,onCheckedChange=null,enabled=can,
-            colors=SwitchDefaults.colors(checkedTrackColor=Amber,checkedThumbColor=BG))
+        Glyph(Icons.Rounded.Lightbulb,if(on)Amber else Muted,25)
+        // The row owns input. Keep the thumb and track colors steady while awaiting feedback.
+        Switch(checked=on,onCheckedChange=null,enabled=online && lamp.on!=null,
+            colors=SwitchDefaults.colors(checkedTrackColor=Amber,checkedThumbColor=BG,
+                disabledCheckedTrackColor=Amber.copy(.65f),disabledCheckedThumbColor=BG))
     }
 }
 
-@Composable internal fun Controls(app:PanelApp,tab:Int,r:Report,link:Link,demo:Boolean,visible:Boolean,run:(Manual)->Unit){
+@Composable internal fun Controls(app:PanelApp,tab:Int,r:Report,link:Link,demo:Boolean,visible:Boolean,run:(Manual)->Unit,simulate:(Spool)->Unit){
     val until by app.bambu.manualUntil.collectAsState()
     val tick by produceState(now(),visible){while(visible){value=now();delay(400)}}
     val block=when{
@@ -46,19 +46,28 @@ import kotlin.math.roundToInt
     var picking by remember{mutableStateOf(false)}
     var heater by remember{mutableStateOf<Boolean?>(null)}
     var unlocked by remember{mutableLongStateOf(0L)}
-    LaunchedEffect(visible,link.online,r.state,r.homeBits,r.busyAms,r.error){
+    LaunchedEffect(tab,visible,link.online,demo){
+        if(tab==5 && visible && link.online && !demo)app.bambu.refreshAxes()
+    }
+    LaunchedEffect(visible,link.online,r.state,r.homeBits,r.noAxisFeedback,r.busyAms,r.error){
         pending=null;picking=false;heater=null;unlocked=0
     }
-    fun ask(action:Manual){
+    fun ask(request:Manual){
+        // For an explicit zero flag, require the operator to confirm every single jog.
+        val action=if(request is Manual.Move && r.noAxisFeedback)
+            Manual.Move(request.axis,request.step,confirmedHome=true) else request
+        if(action is Manual.Move && !demo && action.blocked(r)!=null)app.bambu.refreshAxes()
         val reason=(if(action is Manual.Heat && action.bed && visible && (demo || tick>=until))
             (if(demo)null else link.staleBlock(tick)) else block) ?: action.blocked(r)
         when{
             reason!=null->app.notice(reason)
-            action is Manual.Move && now()<unlocked ->run(action)
+            action is Manual.Move && !action.confirmedHome && now()<unlocked ->run(action)
             else -> pending=action
         }
     }
-    if(tab==4)SpoolPage(r,block){ask(r.change(it))}
+    var editing by remember(visible,link.online){mutableStateOf<Spool?>(null)}
+    editing?.let{s->StockEditor(app,r,s,demo,block,simulate){editing=null}}
+    if(tab==4)SpoolPage(r,block,demo || link.online,{editing=it}){ask(r.change(it))}
     else PrinterPage(r,block,unlocked>tick,::ask,{picking=true},{heater=it})
     if(picking)Sheet("选择 AMS 料槽",{picking=false}){
         val list=r.slots.filter{r.present(it.number)}
@@ -82,7 +91,7 @@ import kotlin.math.roundToInt
         Sheet((if(demo)"演示 · " else "")+action.label,{pending=null}){
             val msg=when(action){
                 Manual.Home -> "喷头和热床将移动。取下成品，清空运动范围，确认热床下方无异物。完成前请勿伸手或继续操作。"
-                is Manual.Move -> "确认已取下成品，喷头和热床周围无遮挡。执行本次移动后，30 秒内点按方向键会直接移动。"
+                is Manual.Move -> if(action.confirmedHome)"打印机未提供分轴状态。请目视确认已完成回零、机器已停稳，成品已取下且运动范围无遮挡。仅执行这一步。" else "确认已取下成品，喷头和热床周围无遮挡。执行本次移动后，30 秒内点按方向键会直接移动。"
                 is Manual.Fan -> "调整风扇转速"
                 is Manual.Feed -> "当前喷嘴 ${r.nozzle?.roundToInt()}°C。确认温度适合所装耗材，喷嘴下方有足够空间，手已离开喷嘴。"
                 is Manual.Change -> "当前 ${slotName(action.from?:255)}   →   ${if(action.to==255)"退回 AMS" else slotName(action.to)}  ${action.type}\n打印机会自动加热、移动和送退料。请清空运动范围，确认料路通畅，留意机身提示。"
@@ -94,7 +103,7 @@ import kotlin.math.roundToInt
                 Action(action.confirmLabel,Icons.Rounded.Check,Modifier.weight(1f),enabled=reason==null,filled=true){
                     if(pending===action){
                         pending=null
-                        unlocked=if(action is Manual.Move)now()+30000 else 0
+                        unlocked=if(action is Manual.Move && !action.confirmedHome)now()+30000 else 0
                         run(action)
                     }
                 }
@@ -197,8 +206,7 @@ import kotlin.math.roundToInt
                         }
                     }
                 }
-                val homed=r.homeBits==7
-                Txt(block ?: if(unlocked)"已解锁 · 点按直接移动" else if(homed)"XYZ 已回零" else "请先回零，等待轴状态更新",
+                Txt(block ?: if(unlocked)"已解锁 · 点按直接移动" else r.axisStatus,
                     if(big)21 else 16,when{block!=null->Amber;unlocked->Mint;else->Muted},true,Modifier.align(Alignment.CenterHorizontally))
             }
         }
@@ -263,14 +271,16 @@ import kotlin.math.roundToInt
 @Composable internal fun FanSheet(r:Report,demo:Boolean,link:Link,app:PanelApp,close:()->Unit,run:(Manual)->Unit){
     var selected by remember{mutableIntStateOf(0)}
     var draft by remember(selected){mutableStateOf<Int?>(null)}
-    val live=r.fans[selected]
+    fun displayed(index:Int)=if(demo)r.fans[index] else link.shownFan(index)
+    val waiting=!demo && selected in link.fanRequests
+    val live=displayed(selected)
     val speed=draft?:live?:0
     val action=Manual.Fan(selected+1,speed)
     val until by app.bambu.manualUntil.collectAsState()
     val tick by produceState(now()){while(true){value=now();delay(500)}}
     val reason=when{
         demo->action.blocked(r)
-        until>tick->"请等待上一次操作完成"
+        until>tick->null
         else->link.staleBlock(tick)?:action.blocked(r)
     }
     Sheet("风扇控制",close){
@@ -281,19 +291,19 @@ import kotlin.math.roundToInt
                     .background(if(i==selected)Blue.copy(.17f) else Line)
                     .clickable{selected=i}.padding(vertical=7.dp),horizontalAlignment=Alignment.CenterHorizontally){
                     Txt(name,17,tint,true)
-                    Txt(r.fans[i]?.let{"$it%"}?:"–",22,White,true)
+                    Txt(displayed(i)?.let{"$it%"}?:"–",22,White,true)
                 }
             }
         }
         Row(verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(10.dp)){
-            Key("−10",Modifier.width(62.dp).height(46.dp)){draft=(speed-10).coerceAtLeast(0)}
-            Slider(value=speed.toFloat(),onValueChange={draft=it.roundToInt()},valueRange=0f..100f,modifier=Modifier.weight(1f))
-            Key("+10",Modifier.width(62.dp).height(46.dp)){draft=(speed+10).coerceAtMost(100)}
+            Key("−10",Modifier.width(62.dp).height(46.dp),enabled=!waiting){draft=(speed-10).coerceAtLeast(0)}
+            Slider(enabled=!waiting,value=speed.toFloat(),onValueChange={draft=it.roundToInt()},valueRange=0f..100f,modifier=Modifier.weight(1f))
+            Key("+10",Modifier.width(62.dp).height(46.dp),enabled=!waiting){draft=(speed+10).coerceAtMost(100)}
         }
         Row(horizontalArrangement=Arrangement.spacedBy(8.dp)){
-            Action("关闭",Icons.Rounded.PowerSettingsNew,Modifier.weight(.75f),White){draft=0}
-            Action("满速",Icons.Rounded.Air,Modifier.weight(.75f),Blue){draft=100}
-            Action("应用 $speed%",Icons.Rounded.Check,Modifier.weight(1.25f),enabled=reason==null && draft!=null,filled=true){
+            Action("关闭",Icons.Rounded.PowerSettingsNew,Modifier.weight(.75f),White,enabled=!waiting){draft=0}
+            Action("满速",Icons.Rounded.Air,Modifier.weight(.75f),Blue,enabled=!waiting){draft=100}
+            Action("应用 $speed%",Icons.Rounded.Check,Modifier.weight(1.25f),enabled=!waiting && (demo || tick>=until) && reason==null && draft!=null,filled=true){
                 run(action);draft=null
             }
         }
