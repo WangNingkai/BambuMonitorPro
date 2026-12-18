@@ -1,0 +1,22 @@
+{
+  "changelog": "## 更新内容\n\n- 调整横屏首页和设备控制页布局。首页显示打印进度、完成时间和耗时，调速按钮显示当前速度百分比。右侧可切换设备外观、3D 模型和机内实况。\n- 更新 P1S 外观图。开启腔灯后，图中显示辅助散热风扇、丝杆和打印板反光。\n- 机内文件分批加载，读取过程中可搜索和选择已加载的文件。退出预览后保留列表位置。\n- 增加 3D 模型预览。首页按打印进度显示模型，文件页可按打印盘预览。全屏支持单指拖动旋转和双指缩放。\n- 增加耗材余量管理。支持同步设备上报的余量，也可在本机设置克数，按切片数据和已记录的打印进度估算用量。\n- 配对后自动保持打印连接。支持常驻通知和将工作台设为系统桌面。\n- 前摄检测的自动息屏延迟可设为 5 秒、30 秒、1 分钟或 5 分钟，默认 30 秒。\n- 增加 AMS 温度和湿度的显示。在「耗材」页切换料箱时，温湿度随所选料箱更新。\n- 增加后台更新检查。发现新版本时，首页和设置页显示红点，不弹窗。\n\n[更新日志与截图](https://github.com/daxiaamu/BambuMonitorPro/blob/v1.4.37/docs/v1.4.24/README.md) · [首页画面切换演示](https://raw.githubusercontent.com/daxiaamu/BambuMonitorPro/v1.4.37/docs/v1.4.24/01-home.gif) · [双指缩放演示](https://raw.githubusercontent.com/daxiaamu/BambuMonitorPro/v1.4.37/docs/v1.4.24/04-zoom.gif)\n\n## 安装\n\n适用于 Android 8.0 及以上版本。下载 `BambuMonitorPro-1.4.37.apk` 安装。覆盖安装会重启工作台，请在打印机空闲时操作。\n\nSHA-256 `3b99e6d8f6438f64ba8173bd176378bf705a5ba7862fd876b6153c3ebaf4e0d7`\r\n",
+  "channel": "stable",
+  "maxForcedVersionCode": 0,
+  "policyRevision": 45000,
+  "publishedAt": "2026-12-18T17:19:33Z",
+  "schemaVersion": 1,
+  "sha256": "3b99e6d8f6438f64ba8173bd176378bf705a5ba7862fd876b6153c3ebaf4e0d7",
+  "size": 34310652,
+  "urls": [
+    "https://gh.monlor.com/https://github.com/daxiaamu/BambuMonitorPro/releases/download/v1.4.37/BambuMonitorPro-1.4.37.apk",
+    "https://v6.gh-proxy.org/https://github.com/daxiaamu/BambuMonitorPro/releases/download/v1.4.37/BambuMonitorPro-1.4.37.apk",
+    "https://v6.gh-proxy.com/https://github.com/daxiaamu/BambuMonitorPro/releases/download/v1.4.37/BambuMonitorPro-1.4.37.apk",
+    "https://gh-proxy.org/https://github.com/daxiaamu/BambuMonitorPro/releases/download/v1.4.37/BambuMonitorPro-1.4.37.apk",
+    "https://gh-proxy.com/https://github.com/daxiaamu/BambuMonitorPro/releases/download/v1.4.37/BambuMonitorPro-1.4.37.apk",
+    "https://gh.3w.pm/https://github.com/daxiaamu/BambuMonitorPro/releases/download/v1.4.37/BambuMonitorPro-1.4.37.apk",
+    "https://ghproxy.vip/https://github.com/daxiaamu/BambuMonitorPro/releases/download/v1.4.37/BambuMonitorPro-1.4.37.apk",
+    "https://github.com/daxiaamu/BambuMonitorPro/releases/download/v1.4.37/BambuMonitorPro-1.4.37.apk"
+  ],
+  "versionCode": 45,
+  "versionName": "1.4.37"
+}

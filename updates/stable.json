@@ -1,0 +1,8 @@
+{
+  "channel": "stable",
+  "expiresAt": "2027-12-18T17:22:49+00:00",
+  "manifest": "updates/manifests/45000-01797f9712c7a8d0d563965d7ad4b0b2793c194f26ba7149e7a4387ab1d0be18.json",
+  "policyRevision": 45000,
+  "schemaVersion": 1,
+  "sha256": "01797f9712c7a8d0d563965d7ad4b0b2793c194f26ba7149e7a4387ab1d0be18"
+}
