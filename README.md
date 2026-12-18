@@ -4,15 +4,39 @@
 
 支持 Android 8.0 及以上，可向左或向右横放。基础功能无需 Root、Xposed 或 Home Assistant。本项目由社区开发，与拓竹、小米无官方关联。
 
-[下载 v1.4.3 APK](https://github.com/daxiaamu/BambuMonitorPro/releases/download/v1.4.3/BambuMonitorPro-1.4.3.apk) · [所有版本](https://github.com/daxiaamu/BambuMonitorPro/releases) · [自行构建](#构建与测试)
+[下载 APK](https://github.com/daxiaamu/BambuMonitorPro/releases/latest) · [▶ 观看抖音演示](https://www.douyin.com/video/7720439311929974500) · [界面截图](#界面截图) · [所有版本](https://github.com/daxiaamu/BambuMonitorPro/releases) · [自行构建](#构建与测试)
 
-| 打印工作台 | 设备控制 |
+<p align="center">
+  <a href="https://www.douyin.com/video/7720439311929974500"><img src="preview/landscape/douyin-cover.jpg" width="20%" alt="点击观看抖音演示《旧手机变身 P1S 触控屏》"></a>
+  <a href="preview/landscape/8t-demo.png"><img src="preview/landscape/8t-demo.png" width="76%" alt="打印首页显示进度、预计完成时间、喷嘴和热床温度、AMS 耗材及智能设备开关"></a>
+</p>
+
+**[旧手机变身 P1S 触控屏](https://www.douyin.com/user/self?modal_id=7720439311929974500)** · 点击左侧封面看视频，点击右侧首页截图看大图。
+
+## 界面截图
+
+以下截图来自 v1.4.7 横屏演示，使用模拟数据。已发布的 APK 界面可能有所不同。
+
+| 打印完成 · 完成时间与耗时 | 设备控制 · 移轴、温控与进退料 |
 | --- | --- |
-| ![打印进度、温度与联动设备](preview/landscape/8t-demo.png) | ![轴移动、温控与进退料](preview/landscape/8t-idle-machine.png) |
-| **AMS 耗材** | **机内文件** |
-| ![料槽颜色、类型与余量](preview/landscape/8t-ams.png) | ![选盘与 AMS 映射](preview/landscape/8t-plate.png) |
+| ![打印完成时间、耗时和总层数](preview/landscape/8t-finished-home.png) | ![XYZ 点动、回零、喷嘴和热床温控、挤出及进退料](preview/landscape/8t-idle-machine.png) |
+| **AMS 耗材 · 当前料槽与余量** | **智能设备 · 工作灯与排风扇联动** |
+| ![四个料槽的耗材类型、颜色和剩余量](preview/landscape/8t-ams.png) | ![工作灯随人脸检测开关，排风扇按耗材类型联动](preview/landscape/8t-smart.png) |
+| **机内文件 · 浏览存储卡** | **打印准备 · 选盘与料槽映射** |
+| ![浏览缓存目录和已切片的文件](preview/landscape/8t-files.png) | ![选择打印盘、AMS 料槽与自动调平](preview/landscape/8t-plate.png) |
 
-以上预览使用模拟数据。
+<details>
+<summary>对比腔灯开关效果</summary>
+
+| 关灯 | 开灯 |
+| --- | --- |
+| ![腔灯关闭](preview/landscape/8t-printer-off.png) | ![腔灯点亮，左侧灯条和打印仓变亮](preview/landscape/8t-printer-on.png) |
+
+外观图根据腔灯状态模拟仓内照明。查看实际画面请点首页的「实况」。
+
+[P1S Combo 产品图来源](https://3dexpress.my/bambu-lab-p1s/) · [透明底原图](https://i0.wp.com/3dexpress.my/wp-content/uploads/2023/08/p1s-combo-crop.png?fit=3252%2C4708&ssl=1)。产品图权利归原权利人所有。
+
+</details>
 
 ## 第一次使用
 
