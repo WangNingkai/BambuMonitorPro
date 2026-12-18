@@ -254,8 +254,12 @@ private val clockFormat=DateTimeFormatter.ofPattern("HH:mm")
             if(online){
                 Row(Modifier.fillMaxWidth().clickable{detail=true}.heightIn(min=if(tall)58.dp else 36.dp),
                     verticalAlignment=Alignment.CenterVertically){
-                    Txt(if(r.error==0L)name else "打印错误  0x${r.error.toString(16)}",if(tall)27 else if(tight)18 else 21,
-                        if(r.error==0L)White else Red,true,Modifier.weight(1f))
+                    Txt(when{
+                        r.failedUnload -> "AMS 退料失败"
+                        r.hasPrintFault -> "打印错误  0x${r.error.toString(16)}"
+                        else -> name
+                    },if(tall)27 else if(tight)18 else 21,
+                        if(r.hasPrintFault)Red else White,true,Modifier.weight(1f))
                     Glyph(Icons.Rounded.ChevronRight,Muted,29)
                 }
                 // Keep the percentage and its bar together as the card grows.
@@ -308,7 +312,8 @@ private val clockFormat=DateTimeFormatter.ofPattern("HH:mm")
                 else if(r.timing.start==null)Txt("缺少开始时间，无法计算本次耗时。",18,Muted,lines=2)
             }
         }
-        if(r.error!=0L)Txt("错误码  0x${r.error.toString(16)}",19,Red)
+        if(r.cancelledTask)Txt("任务取消  0x0300400C",19,Muted)
+        else if(r.hasPrintFault)Txt("错误码  0x${r.error.toString(16)}",19,Red)
     }
 }
 

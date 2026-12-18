@@ -101,9 +101,13 @@ data class Report(
     val activeAms get()=tray?.takeIf{it in 0..15}?.div(4) ?: amsUnits.first()
     val current get() = slots.find { it.number==tray }?.type?.trim()?.takeIf { it.isNotBlank() }
     val printing get() = state in setOf("RUNNING","PAUSE","PREPARE")
+    // Preserve the cancellation code in task details without treating it as an active fault.
+    val cancelledTask get()=state=="FAILED" && error==0x0300400CL
+    val failedUnload get()=state=="FAILED" && error==0x07008003L
+    val hasPrintFault get()=error!=0L && !cancelledTask
     val status get() = when(state) {
         "RUNNING" -> "打印中"; "PAUSE" -> "已暂停"; "PREPARE" -> "准备中"
-        "IDLE" -> "空闲"; "FINISH" -> "已完成"; "FAILED" -> "打印失败"
+        "IDLE" -> "空闲"; "FINISH" -> "已完成"; "FAILED" -> if(cancelledTask)"已取消" else "打印失败"
         "" -> "等待状态"; else -> state
     }
     // P1S sends deltas. Missing fields are unchanged, explicitly empty trays clear cached data.

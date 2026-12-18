@@ -13,12 +13,15 @@ private fun Spool?.loadTemp():Int {
 internal val Report.filament get()=slots.find{it.number==tray}
 internal val Report.minExtrude get()=maxOf(200,filament?.low?:0)
 internal val Report.busyAms get()=amsState!=null && (amsState shr 8) !in listOf(0,3)
-internal val Report.manualBlock:String? get()=when {
-    state !in listOf("IDLE","FINISH")->"仅空闲或完成后可操作"
-    error!=0L->"请先处理打印机报错"
+private fun Report.manualGuard(recovery:Boolean):String?=when {
+    state!="IDLE" && state!="FINISH" && !(recovery && state=="FAILED")->"仅空闲或完成后可操作"
+    hasPrintFault && !(recovery && failedUnload)->"请先处理打印机报错"
+    failedUnload && amsState==null->"等待 AMS 状态"
     busyAms->if(amsState?.shr(8)==1)"AMS 正在换料" else "AMS 忙，请稍候"
     else->null
 }
+internal val Report.manualBlock get()=manualGuard(recovery=false)
+internal val Report.axisAndNozzleBlock get()=manualGuard(recovery=true)
 
 // Bambu Studio DevAxis treats a zero *whole field* differently from zero XYZ bits.
 // Keep manual confirmation for firmware with no per-axis information.
@@ -60,6 +63,8 @@ internal sealed class Manual(val label:String,val holdMs:Long=1500) {
         if(tuning && r.state in listOf("PAUSE","RUNNING")){
             if(r.error!=0L || r.busyAms)return "打印机忙碌或报错"
             if(this is Heat && target==0)return "打印中不能关闭热床"
+        }else if(this is Move || this===Home || this is Heat && !bed){
+            r.axisAndNozzleBlock?.let{return it}
         }else r.manualBlock?.let { return it }
         return when(this){
             is Move -> when{
@@ -90,8 +95,9 @@ internal sealed class Manual(val label:String,val holdMs:Long=1500) {
             else ->null
         }
     }
-    fun packet(r:Report,sequence:String):String {
+    fun packet(r:Report,sequence:String,confirmedUnloadFault:Boolean=false):String {
         check(blocked(r)==null)
+        check(!r.failedUnload || confirmedUnloadFault)
         val p=json("sequence_id" to sequence)
         if(this is Change){
             val unload=to==255

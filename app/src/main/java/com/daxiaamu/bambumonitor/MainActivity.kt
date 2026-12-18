@@ -123,7 +123,7 @@ internal const val FULL_PRINTER=7
             }
             app.notice("演示 · ${action.label}")
         }else app.scope.launch{
-            try{app.bambu.operate(action);if(action !is Manual.Fan)app.notice("已发送 · ${action.label}")}
+            try{app.bambu.operate(action,report);if(action !is Manual.Fan)app.notice("已发送 · ${action.label}")}
             catch(e:Exception){app.notice(if(e is DeviceError)e.detail else "发送异常，请核对设备状态，勿重复操作")}
         }
     }

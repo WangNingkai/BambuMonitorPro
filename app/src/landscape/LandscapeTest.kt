@@ -616,7 +616,7 @@ private fun render(w:Int,h:Int,prefix:String) {
                 click(slot)
                 shadowOf(Looper.getMainLooper()).idleFor(350,TimeUnit.MILLISECONDS)
                 val dialog=checkNotNull(org.robolectric.shadows.ShadowDialog.getLatestDialog())
-                check(dialog.isShowing)
+                check(dialog.isShowing){"No confirmation for $slot: ${org.robolectric.shadows.ShadowToast.getTextOfLatestToast()}"}
                 val dialogRoot=checkNotNull(composeRoot(dialog.window!!.decorView))
                 val buttons=nodes(dialogRoot.semanticsOwner.rootSemanticsNode).filter {
                     it.config.getOrNull(SemanticsActions.OnClick)!=null
@@ -643,7 +643,61 @@ private fun render(w:Int,h:Int,prefix:String) {
             frame("ams-restored")
             checkTransfer("A3","确认进料")
             checkTransfer("A1","确认退料")
-            click("设备");frame("after-cancel")
+            // Keep the same device page open while a real home_flag update arrives.
+            val unhomed=single.report.merge(json("home_flag" to 0x800))
+            printer.status.value=single.copy(report=unhomed,at=now())
+            click("设备");frame("before-homing")
+            check(hasText("XYZ 未回零"))
+            printer.status.value=single.copy(report=unhomed.merge(json("home_flag" to 0x807)),at=now())
+            frame("after-homing")
+            check(hasText("XYZ 已回零"))
+            checkTransfer("X+","确认执行")
+            checkTransfer("Y+","确认执行")
+            checkTransfer("床升","确认执行")
+            // Losing the Z flag on the same page must re-lock Z, not leave a stale permit.
+            printer.status.value=single.copy(report=unhomed.merge(json("home_flag" to 0x803)),at=now())
+            frame("partial-homing")
+            check(hasText("Z 未回零"))
+            click("床升")
+            shadowOf(Looper.getMainLooper()).idleFor(350,TimeUnit.MILLISECONDS)
+            check(org.robolectric.shadows.ShadowToast.getTextOfLatestToast()=="Z 轴未回零，请先回零")
+            checkTransfer("X+","确认执行")
+            val failed=single.report.copy(state="FAILED")
+            fun showFailed(report:Report,name:String,age:Long=0){
+                printer.status.value=single.copy(report=report,at=now()-age)
+                frame(name)
+            }
+            showFailed(failed,"failed-controls")
+            check(hasText("打印失败") && hasText("XYZ 已回零"))
+            for(label in listOf("X+","Y+","床升","床降","回零"))check(enabled(label)){label}
+            for(label in listOf("挤出","退料","进料"))check(!enabled(label)){label}
+            checkTransfer("X+","确认执行")
+            fun dialogClick(label:String){
+                shadowOf(Looper.getMainLooper()).idleFor(350,TimeUnit.MILLISECONDS)
+                val dialog=checkNotNull(org.robolectric.shadows.ShadowDialog.getLatestDialog())
+                check(dialog.isShowing)
+                val owner=checkNotNull(composeRoot(dialog.window!!.decorView))
+                val key=nodes(owner.semanticsOwner.rootSemanticsNode).single{
+                    it.config.contains(SemanticsActions.OnClick) &&
+                        it.config.getOrNull(SemanticsProperties.Text)?.any{s->s.text==label}==true
+                }
+                check(!key.config.contains(SemanticsProperties.Disabled))
+                check(key.config[SemanticsActions.OnClick].action!!.invoke())
+            }
+            click("喷嘴");dialogClick("设置温度");dialogClick("取消")
+            showFailed(failed.copy(error=0x07008003),"failed-unload")
+            check(hasText("AMS 退料失败 · 逐次确认") && enabled("X+") && !enabled("退料"))
+            checkTransfer("床升","确认执行")
+            click("喷嘴");dialogClick("设置温度");dialogClick("取消")
+            showFailed(failed.copy(error=1),"failed-error")
+            check(!enabled("X+") && hasText("请先处理打印机报错"))
+            showFailed(failed.copy(error=0x0300400C),"failed-cancelled")
+            check(enabled("X+") && hasText("已取消"))
+            showFailed(failed.copy(amsState=260),"failed-busy")
+            check(!enabled("回零") && hasText("AMS 正在换料"))
+            showFailed(failed,"failed-stale",15000L)
+            check(!enabled("床升")){"stale panel now=${now()} at=${printer.status.value.at} reason=${printer.status.value.staleBlock(now())}"}
+            printer.status.value=single.copy(report=failed,at=now())
             printer.manualUntil.value=now()+4000
             frame("locked-machine")
             for(label in listOf("X+","床升","回零","进料","退料"))check(!enabled(label)){label}

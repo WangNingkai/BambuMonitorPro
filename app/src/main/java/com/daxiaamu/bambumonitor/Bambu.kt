@@ -337,7 +337,7 @@ class Bambu(private val context:Context,private val scope:CoroutineScope) {
     }
     internal val manualUntil=MutableStateFlow(0L)
     private val sending=java.util.concurrent.atomic.AtomicBoolean(false)
-    internal suspend fun operate(action:Manual) {
+    internal suspend fun operate(action:Manual,confirmed:Report) {
         val session=current ?: throw DeviceError("请先连接打印机")
         val device=printer
         val requested=now()
@@ -359,7 +359,9 @@ class Bambu(private val context:Context,private val scope:CoroutineScope) {
                 if(!device.serial.startsWith("01P",true))throw DeviceError("仅支持 P1S 手动控制")
                 if(time<manualUntil.value)throw DeviceError("请等待上一次操作完成")
                 (link.staleBlock(time) ?: action.blocked(link.report))?.let{throw DeviceError(it)}
-                val packet=action.packet(link.report,Commands.next())
+                if(confirmed.state!=link.report.state || confirmed.error!=link.report.error)
+                    throw DeviceError("打印状态已变化，请重新确认")
+                val packet=action.packet(link.report,Commands.next(),confirmedUnloadFault=confirmed.failedUnload)
                 if(index!=null){
                     val claim=checkNotNull(fan)
                     val sent=claim.copy(sentAt=now())

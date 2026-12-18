@@ -566,7 +566,7 @@ class PanelTest {
     }
     @Test fun manualInterlocks(){
         for(m in listOf(Manual.Move('X',1),Manual.Home,Manual.Feed(5,0),Manual.Heat(false,210),ready.change(5))){
-            for(bad in listOf("RUNNING","PAUSE","PREPARE","FAILED","","UNKNOWN"))
+            for(bad in listOf("RUNNING","PAUSE","PREPARE","","UNKNOWN"))
                 assertTrue(runCatching{encode(m,ready.copy(state=bad))}.isFailure)
             assertNotNull(m.blocked(ready.copy(error=1)))
             assertNotNull(m.blocked(ready.copy(amsState=260)))
@@ -574,6 +574,54 @@ class PanelTest {
         assertNull(Link(ready,true,at=1000).controlBlock(9000))
         assertNotNull(Link(ready,false,at=1000).controlBlock(1000))
         assertNotNull(Link(ready,true,at=1000).controlBlock(14000))
+    }
+    @Test fun failedPrintRecovery(){
+        val failed=ready.copy(state="RUNNING").merge(json("gcode_state" to "FAILED","print_error" to 0))
+        val cancelled=failed.merge(json("print_error" to 50348044))
+        assertEquals("打印失败",failed.status)
+        assertEquals("已取消",cancelled.status)
+        assertFalse(cancelled.hasPrintFault)
+        assertTrue(failed.copy(error=0x0300400D).hasPrintFault)
+        val recovery=listOf(Manual.Heat(false,210),Manual.Heat(false,0),Manual.Home)+
+            "XYZ".map{Manual.Move(it,10)}
+        for(r in listOf(failed,cancelled)){
+            assertEquals("FAILED",r.state)
+            assertNull(r.axisAndNozzleBlock)
+            assertEquals("M104 S210\n",encode(Manual.Heat(false,210),r).getString("param"))
+            for(action in recovery){
+                assertNull(action.blocked(r))
+                assertEquals(encode(action,ready).getString("param"),encode(action,r).getString("param"))
+                for(unsafe in listOf(r.copy(error=1),r.copy(error=0x0300400D),r.copy(amsState=260),
+                    r.copy(state="PREPARE"),r.copy(state="RUNNING"),r.copy(state="PAUSE"))){
+                    assertTrue(runCatching{encode(action,unsafe)}.isFailure)
+                }
+            }
+            assertNotNull(Manual.Move('Z',10).blocked(r.copy(homeBits=3)))
+            assertNotNull(Manual.Move('X',10,true).blocked(r.copy(homeBits=null)))
+            assertNotNull(Manual.Move('X',10).blocked(r.copy(homeBits=0,homeFlag=0L)))
+            assertNotNull(Link(r,true,at=1000).controlBlock(1200))
+            for(other in listOf(Manual.Feed(5,0),r.change(5),Manual.Heat(true,55),Manual.Fan(1,50)))
+                assertNotNull(other.blocked(r))
+            assertNotNull(PrintPlan(CardItem("/a.gcode",false,90),Plate(0),false,emptyMap()).blocked(r))
+        }
+        assertNotNull(Manual.Home.blocked(cancelled.copy(state="IDLE")))
+    }
+    @Test fun failedUnloadRequiresExplicitConfirmation(){
+        val r=ready.merge(json("gcode_state" to "FAILED","print_error" to 0x07008003L))
+        assertTrue(r.hasPrintFault && r.failedUnload)
+        for(a in listOf(Manual.Home,Manual.Heat(false,215),Manual.Heat(false,0))+"XYZ".map{Manual.Move(it,10)}){
+            assertNull(a.blocked(r))
+            assertTrue(runCatching{a.packet(r,"3")}.isFailure)
+            assertEquals(a.packet(ready,"3"),a.packet(r,"3",confirmedUnloadFault=true))
+            for(v in listOf(r.copy(state="RUNNING"),r.copy(state="PAUSE"),r.copy(state="IDLE"),
+                r.copy(error=0x07008004),r.copy(amsState=null),r.copy(amsState=260))){
+                assertTrue(runCatching{a.packet(v,"3",confirmedUnloadFault=true)}.isFailure)
+            }
+        }
+        assertNotNull(Manual.Move('Z',1).blocked(r.copy(homeBits=3)))
+        assertNotNull(Manual.Feed(1,0).blocked(r))
+        assertNotNull(r.change(255).blocked(r))
+        assertNotNull(r.manualBlock)
     }
     @Test fun extrusion(){
         for(i in listOf(1,-1,5,-5,10,-10)){

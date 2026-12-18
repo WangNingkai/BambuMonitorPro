@@ -8,8 +8,8 @@ android {
         applicationId 'com.daxiaamu.bambumonitor'
         minSdk 26
         targetSdk 35
-        versionCode 45
-        versionName "1.4.37"
+        versionCode 46
+        versionName "1.4.38"
     }
     if (project.hasProperty('landscape')) {
         sourceSets.test.kotlin.srcDir 'src/landscape'

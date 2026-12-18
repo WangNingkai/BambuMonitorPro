@@ -34,14 +34,17 @@ import kotlin.math.roundToInt
 
 @Composable internal fun Controls(app:PanelApp,tab:Int,r:Report,link:Link,demo:Boolean,visible:Boolean,run:(Manual)->Unit,simulate:(Spool)->Unit){
     val until by app.bambu.manualUntil.collectAsState()
-    val tick by produceState(now(),visible){while(visible){value=now();delay(400)}}
-    val block=when{
+    val clockTick by produceState(now(),visible){while(visible){value=now();delay(400)}}
+    val tick=maxOf(clockTick,now())
+    val connectionBlock=when{
         !visible -> "面板未激活"
-        demo -> r.manualBlock
+        demo -> null
         !link.online -> "等待打印机连接"
         until>tick -> "操作间隔  ${(until-tick+999)/1000} 秒"
-        else -> link.controlBlock(tick)
+        else -> link.staleBlock(tick)
     }
+    val block=connectionBlock ?: r.manualBlock
+    val axisBlock=connectionBlock ?: r.axisAndNozzleBlock
     var pending by remember{mutableStateOf<Manual?>(null)}
     var picking by remember{mutableStateOf(false)}
     var heater by remember{mutableStateOf<Boolean?>(null)}
@@ -52,23 +55,25 @@ import kotlin.math.roundToInt
     LaunchedEffect(visible,link.online,r.state,r.homeBits,r.noAxisFeedback,r.busyAms,r.error){
         pending=null;picking=false;heater=null;unlocked=0
     }
-    fun ask(request:Manual){
+    // A local ::ask reference compares equal across recompositions even when it
+    // captured different home bits. Retained click handlers must use the latest report.
+    val latestAsk=rememberUpdatedState<(Manual)->Unit>{ request ->
         // For an explicit zero flag, require the operator to confirm every single jog.
         val action=if(request is Manual.Move && r.noAxisFeedback)
             Manual.Move(request.axis,request.step,confirmedHome=true) else request
         if(action is Manual.Move && !demo && action.blocked(r)!=null)app.bambu.refreshAxes()
-        val reason=(if(action is Manual.Heat && action.bed && visible && (demo || tick>=until))
-            (if(demo)null else link.staleBlock(tick)) else block) ?: action.blocked(r)
+        val reason=connectionBlock ?: action.blocked(r)
         when{
             reason!=null->app.notice(reason)
-            action is Manual.Move && !action.confirmedHome && now()<unlocked ->run(action)
+            action is Manual.Move && !r.failedUnload && !action.confirmedHome && now()<unlocked ->run(action)
             else -> pending=action
         }
     }
+    val ask:(Manual)->Unit=remember { { request -> latestAsk.value(request) } }
     var editing by remember(visible,link.online){mutableStateOf<Spool?>(null)}
     editing?.let{s->StockEditor(app,r,s,demo,block,simulate){editing=null}}
     if(tab==4)SpoolPage(r,block,demo || link.online,{editing=it}){ask(r.change(it))}
-    else PrinterPage(r,block,unlocked>tick,::ask,{picking=true},{heater=it})
+    else PrinterPage(r,axisBlock,block==null,unlocked>tick,ask,{picking=true},{heater=it})
     if(picking)Sheet("选择 AMS 料槽",{picking=false}){
         val list=r.slots.filter{r.present(it.number)}
         if(list.isEmpty()) Hint("没有识别到可用的 AMS 料槽")
@@ -86,8 +91,7 @@ import kotlin.math.roundToInt
     }
     heater?.let { bed->TemperatureSheet(bed,r,{heater=null}){heater=null;ask(Manual.Heat(bed,it))} }
     pending?.let { action->
-        val reason=(if(action is Manual.Heat && action.bed && visible && (demo || tick>=until))
-            (if(demo)null else link.staleBlock(tick)) else block) ?: action.blocked(r)
+        val reason=connectionBlock ?: action.blocked(r)
         Sheet((if(demo)"演示 · " else "")+action.label,{pending=null}){
             val msg=when(action){
                 Manual.Home -> "喷头和热床将移动。取下成品，清空运动范围，确认热床下方无异物。完成前请勿伸手或继续操作。"
@@ -97,13 +101,20 @@ import kotlin.math.roundToInt
                 is Manual.Change -> "当前 ${slotName(action.from?:255)}   →   ${if(action.to==255)"退回 AMS" else slotName(action.to)}  ${action.type}\n打印机会自动加热、移动和送退料。请清空运动范围，确认料路通畅，留意机身提示。"
                 is Manual.Heat -> if(action.target==0)"将目标温度设为 0°C，降温需要时间。" else if(r.printing)"打印中调整热床可能影响附着力，后续切片指令可能覆盖设定。" else "请确认温度适合耗材及打印板。加热期间请在场看护，用完请停止加热。"
             }
-            Txt(reason ?: msg,18,if(reason==null)Muted else Amber,lines=6)
+            val prompt=when{
+                r.failedUnload && action is Manual.Move -> "AMS 退料失败。确认已停稳、已回零，打印件已取下，料路无牵拉，运动范围无遮挡。仅移动这一步。"
+                r.failedUnload && action===Manual.Home -> "AMS 退料失败。确认已停稳、料路无牵拉后再回零。"+msg
+                r.failedUnload -> "AMS 退料失败。请确认机器已停稳，手已远离喷嘴。"+msg
+                r.state=="FAILED" -> "请确认打印机已停稳。"+msg
+                else -> msg
+            }
+            Txt(reason ?: prompt,18,if(reason==null)Muted else Amber,lines=6)
             Row(horizontalArrangement=Arrangement.spacedBy(10.dp)){
                 Action("取消",Icons.Rounded.Close,Modifier.weight(1f),White){pending=null}
                 Action(action.confirmLabel,Icons.Rounded.Check,Modifier.weight(1f),enabled=reason==null,filled=true){
                     if(pending===action){
                         pending=null
-                        unlocked=if(action is Manual.Move && !action.confirmedHome)now()+30000 else 0
+                        unlocked=if(action is Manual.Move && !r.failedUnload && !action.confirmedHome)now()+30000 else 0
                         run(action)
                     }
                 }
@@ -152,7 +163,7 @@ import kotlin.math.roundToInt
         Txt(label,19,color,true)
     }
 }
-@Composable private fun PrinterPage(r:Report,block:String?,unlocked:Boolean,ask:(Manual)->Unit,pick:()->Unit,heat:(Boolean)->Unit){
+@Composable private fun PrinterPage(r:Report,block:String?,canFeed:Boolean,unlocked:Boolean,ask:(Manual)->Unit,pick:()->Unit,heat:(Boolean)->Unit){
     var step by remember{mutableIntStateOf(10)}
     var length by remember{mutableIntStateOf(5)}
     val can=block==null
@@ -206,8 +217,12 @@ import kotlin.math.roundToInt
                         }
                     }
                 }
-                Txt(block ?: if(unlocked)"已解锁 · 点按直接移动" else r.axisStatus,
-                    if(big)21 else 16,when{block!=null->Amber;unlocked->Mint;else->Muted},true,Modifier.align(Alignment.CenterHorizontally))
+                Txt(block ?: when{
+                    r.failedUnload -> "AMS 退料失败 · 逐次确认"
+                    unlocked -> "已解锁 · 点按直接移动"
+                    else -> r.axisStatus
+                },
+                    if(big)21 else 16,when{block!=null || r.failedUnload->Amber;unlocked->Mint;else->Muted},true,Modifier.align(Alignment.CenterHorizontally))
             }
         }
         @Composable fun Tools(mod:Modifier){
@@ -238,8 +253,8 @@ import kotlin.math.roundToInt
                         Txt("mm",16,Muted,true)
                     }
                     Row(Modifier.weight(1f),horizontalArrangement=Arrangement.spacedBy(7.dp)){
-                        Key("挤出",Modifier.weight(1f).fillMaxHeight(),Icons.Rounded.South,Amber,can){ask(Manual.Feed(length,r.tray))}
-                        Key("回抽",Modifier.weight(1f).fillMaxHeight(),Icons.Rounded.North,White,can){ask(Manual.Feed(-length,r.tray))}
+                        Key("挤出",Modifier.weight(1f).fillMaxHeight(),Icons.Rounded.South,Amber,canFeed){ask(Manual.Feed(length,r.tray))}
+                        Key("回抽",Modifier.weight(1f).fillMaxHeight(),Icons.Rounded.North,White,canFeed){ask(Manual.Feed(-length,r.tray))}
                     }
                 }
                 Column(Modifier.weight(1.1f).clip(RoundedCornerShape(16.dp)).background(SurfaceColor).padding(horizontal=9.dp,vertical=7.dp),
@@ -250,8 +265,8 @@ import kotlin.math.roundToInt
                             if(big)21 else 17,Muted,true)
                     }
                     Row(Modifier.weight(1f),horizontalArrangement=Arrangement.spacedBy(7.dp)){
-                        Key("进料",Modifier.weight(1f).fillMaxHeight(),Icons.Rounded.Login,Mint,can,pick)
-                        Key("退料",Modifier.weight(1f).fillMaxHeight(),Icons.Rounded.Logout,White,can && r.tray in 0..15){ask(r.change(255))}
+                        Key("进料",Modifier.weight(1f).fillMaxHeight(),Icons.Rounded.Login,Mint,canFeed,pick)
+                        Key("退料",Modifier.weight(1f).fillMaxHeight(),Icons.Rounded.Logout,White,canFeed && r.tray in 0..15){ask(r.change(255))}
                     }
                 }
             }
