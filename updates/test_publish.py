@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import publish
 
@@ -23,6 +24,16 @@ class PublishTest(unittest.TestCase):
 
     def build(self):
         return publish.build(self.release, 29, self.name, "a" * 64, self.urls, self.policy)
+
+    def test_signer_formats(self):
+        package = f"package: name='{publish.PACKAGE}' versionCode='45' versionName='1.4.37'"
+        for prefix in ("Signer #1", "V3.0 Signer:"):
+            line = f"{prefix} certificate SHA-256 digest: {publish.CERT}\n"
+            with patch("publish.subprocess.check_output", side_effect=[package, line]):
+                self.assertEqual(publish.inspect_apk("app.apk"), (45, "1.4.37"))
+            for bad in ("", line.replace(publish.CERT, "0" * 64), line * 2):
+                with patch("publish.subprocess.check_output", side_effect=[package, bad]):
+                    self.assertRaisesRegex(ValueError, "Signer mismatch", publish.inspect_apk, "app.apk")
 
     def test_channels(self):
         self.policy["stable"].update(maxForcedVersionCode=11, policyRevision=3)

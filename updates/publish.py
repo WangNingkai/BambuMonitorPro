@@ -48,7 +48,9 @@ def inspect_apk(path):
     output = run("aapt", "dump", "badging")
     match = re.search(r"^package: name='([^']+)' versionCode='(\d+)' versionName='([^']+)'", output, re.M)
     require(match and match[1] == PACKAGE, "Package mismatch")
-    certs = re.findall(r"Signer #\d+ certificate SHA-256 digest: (\w+)", run("apksigner", "verify", "--print-certs"))
+    # Build Tools 37 reports the signature scheme instead of a numbered signer.
+    certs = re.findall(r"^(?:Signer #\d+|V\d+(?:\.\d+)? Signer:) certificate SHA-256 digest: ([0-9a-f]{64})$",
+                       run("apksigner", "verify", "--print-certs"), re.M)
     require(certs == [CERT], "Signer mismatch")
     return int(match[2]), match[3]
 
