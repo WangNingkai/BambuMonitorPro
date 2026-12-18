@@ -1,8 +1,8 @@
 {
   "channel": "stable",
-  "expiresAt": "2027-12-18T17:22:49+00:00",
-  "manifest": "updates/manifests/45000-01797f9712c7a8d0d563965d7ad4b0b2793c194f26ba7149e7a4387ab1d0be18.json",
-  "policyRevision": 45000,
+  "expiresAt": "2027-12-18T21:43:08+00:00",
+  "manifest": "updates/manifests/46000-7b186ac6dccaa77e11632a94c9f5efc25b57b6d8610a55d01ae6402a7844729a.json",
+  "policyRevision": 46000,
   "schemaVersion": 1,
-  "sha256": "01797f9712c7a8d0d563965d7ad4b0b2793c194f26ba7149e7a4387ab1d0be18"
+  "sha256": "7b186ac6dccaa77e11632a94c9f5efc25b57b6d8610a55d01ae6402a7844729a"
 }
