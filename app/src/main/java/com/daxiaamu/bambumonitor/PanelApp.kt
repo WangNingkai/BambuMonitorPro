@@ -44,7 +44,7 @@ private class Vault(context:Context) {
     }
 }
 data class Reading(val on:Boolean?=null,val busy:Boolean=false,val note:String="等待同步",
-                   val pending:Boolean?=null,val unconfirmed:Boolean=false) {
+                   val pending:Boolean?=null,val unconfirmed:Boolean=false,val climate:Climate?=null) {
     val displayed get()=pending ?: on
     val canToggle get()=on!=null && !busy && !unconfirmed
     internal fun begin(target:Boolean?):Reading? {
@@ -65,7 +65,7 @@ class PanelApp:Application() {
     internal val updates by lazy { PanelUpdates(this,scope) }
     val config=MutableStateFlow(Config())
     val readings=MutableStateFlow(mapOf<String,Reading>())
-    val face=MutableStateFlow<Boolean?>(null)
+    val person=MutableStateFlow<Boolean?>(null)
     val cameraNote=MutableStateFlow("未启用")
     val black=MutableStateFlow(false)
     val bambu by lazy { Bambu(this,scope) }
@@ -144,13 +144,13 @@ class PanelApp:Application() {
         if(visible || asleep)return
         active=monitoring.value || sensorActive
         if(!monitoring.value)bambu.disconnect()
-        if(!sensorActive)face.value=null
+        if(!sensorActive)person.value=null
         black.value=false
     }
     fun touch(){ touched=now();black.value=false }
     fun sensor(){
         if(!config.value.detect){
-            stopService(intent);face.value=null;black.value=false;cameraNote.value="未启用"
+            stopService(intent);person.value=null;black.value=false;cameraNote.value="未启用"
         } else if(visible && !sensorActive) {
             if(checkSelfPermission(Manifest.permission.CAMERA)!=PackageManager.PERMISSION_GRANTED) {
                 cameraNote.value="缺少相机权限";return
@@ -168,9 +168,14 @@ class PanelApp:Application() {
     private fun tick(){
         val link=bambu.status.value
         val report=link.report.takeIf { link.online && now()-link.at<35000 }
+        val due=mutableListOf<Device>()
         config.value.devices.forEach { d ->
             val r=routines.getOrPut(d.key){Routine()}
-            val desired=r.engine.decide(d,now(),face.value,report)
+            if(d.isMeter){
+                if(now()>=r.nextRead && readings.value[d.key]?.busy!=true)due+=d
+                return@forEach
+            }
+            val desired=r.engine.decide(d,now(),person.value,report)
             if(desired!=null && desired!=r.lastDesired) {
                 r.retry=0L
                 r.lastDesired=desired
@@ -180,10 +185,39 @@ class PanelApp:Application() {
                 sync(d,desired,true)
             } else if(now()>=r.nextRead) sync(d)
         }
+        if(due.isNotEmpty())syncMeters(due)
+    }
+    private fun syncMeters(devices:List<Device>){
+        val cfg=config.value
+        val pending=devices.filter{it.isMeter && it in cfg.devices && readings.value[it.key]?.busy!=true}
+            .associateWith{routines.getOrPut(it.key){Routine()}}
+        if(pending.isEmpty())return
+        val before=readings.value
+        readings.value=before+pending.keys.associate{it.key to (before[it.key]?:Reading()).copy(busy=true)}
+        scope.launch {
+            val result=runCatching{withContext(Dispatchers.IO){Xiaomi(cfg.mi).climates(pending.keys.toList())}}
+            val next=readings.value.toMutableMap()
+            for((device,routine) in pending){
+                val key=device.key
+                if(routines[key]!==routine)continue
+                routine.nextRead=now()+60_000
+                val value=result.getOrNull()?.get(key)
+                next[key]=when{
+                    value!=null && value.available -> Reading(note="",climate=value)
+                    else -> Reading(note=result.exceptionOrNull()?.explain() ?: value?.issue ?: "暂无上报",
+                        climate=before[key]?.climate,unconfirmed=true)
+                }
+            }
+            readings.value=next
+        }
     }
     fun sync(d:Device,value:Boolean?=null,automatic:Boolean=false) {
         val cfg=config.value
         if(d !in cfg.devices) return
+        if(d.isMeter){
+            if(value==null)syncMeters(listOf(d))
+            return
+        }
         val r=routines.getOrPut(d.key){ Routine() }
         val old=readings.value[d.key]?:Reading()
         if(!automatic && value!=null && (!old.canToggle || old.on==value))return

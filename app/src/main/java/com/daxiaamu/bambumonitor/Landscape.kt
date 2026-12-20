@@ -59,14 +59,14 @@ private val clockFormat=DateTimeFormatter.ofPattern("HH:mm")
     }
 }
 
-@Composable internal fun StatusLine(tab:Int,r:Report,lamp:Reading,online:Boolean,demo:Boolean,hasUpdate:Boolean,unread:Boolean,sensor:String,go:(Int)->Unit,send:(String,String)->Unit,fans:()->Unit,addDevice:()->Unit,leading:@Composable ()->Unit,exit:()->Unit){
+@Composable internal fun StatusLine(tab:Int,printerName:String,r:Report,lamp:Reading,online:Boolean,demo:Boolean,hasUpdate:Boolean,unread:Boolean,sensor:String,go:(Int)->Unit,send:(String,String)->Unit,fans:()->Unit,addDevice:()->Unit,leading:@Composable ()->Unit,exit:()->Unit){
     val time by produceState(LocalTime.now().format(clockFormat)){
         while(true){delay(60000-System.currentTimeMillis()%60000);value=LocalTime.now().format(clockFormat)}
     }
     BoxWithConstraints(Modifier.fillMaxWidth()){
         val wide=maxWidth>=685.dp
         val fileLabel=maxWidth>=530.dp
-        val title=when(tab){4->"AMS 耗材";5->"设备控制";FILE_BROWSER->"机内文件";2->"智能设备";3->"面板设置";else->"P1S"}
+        val title=when(tab){4->"${r.amsTitle} 耗材";5->"设备控制";FILE_BROWSER->"机内文件";2->"智能设备";3->"面板设置";else->printerName}
         Row(Modifier.fillMaxWidth().height(if(wide) 49.dp else 44.dp)
             .padding(start=if(tab==FILE_BROWSER)0.dp else 14.dp,end=14.dp),
             verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(10.dp)){
@@ -138,8 +138,8 @@ private val clockFormat=DateTimeFormatter.ofPattern("HH:mm")
 }
 
 
-@Composable fun Dashboard(app:PanelApp,r:Report,lamp:Reading,online:Boolean,message:String,demo:Boolean,
-                          mock:MutableMap<String,Boolean>,page:MonitorPage,select:(MonitorPage)->Unit,send:(String,String)->Unit,go:(Int)->Unit,openSmart:()->Unit,preview:()->Unit){
+@Composable internal fun Dashboard(app:PanelApp,r:Report,lamp:Reading,online:Boolean,message:String,demo:Boolean,
+                          mock:MutableMap<String,Boolean>,page:MonitorPage,select:(MonitorPage)->Unit,send:(String,String)->Unit,go:(Int)->Unit,openSmart:()->Unit,reprinted:(PrintPlan)->Unit,preview:()->Unit){
     val cfg by app.config.collectAsState()
     BoxWithConstraints(Modifier.fillMaxSize().padding(horizontal=10.dp).padding(bottom=10.dp)){
         val compact=maxHeight<335.dp
@@ -150,7 +150,11 @@ private val clockFormat=DateTimeFormatter.ofPattern("HH:mm")
         val h=when{tall->112.dp;compact->74.dp;else->86.dp}
         @Composable fun Task(mod:Modifier){
             Column(mod,verticalArrangement=Arrangement.spacedBy(gap)){
-                JobPanel(r,online,message,cfg.printer.ready,Modifier.weight(1f),send,{go(3)},preview)
+                key(cfg.printer,r.reprintKey(),online){
+                    JobPanel(r,online,message,cfg.printer.ready,Modifier.weight(1f),send,{go(3)},preview){close->
+                        ReprintPanel(app,r,cfg.printer,demo,{close();go(FILE_BROWSER)}){plan->close();reprinted(plan)}
+                    }
+                }
                 val chamber=r.chamberTemp?.takeIf{online}
                 val dense=chamber!=null && !tall
                 Row(Modifier.fillMaxWidth().height(h),horizontalArrangement=Arrangement.spacedBy(if(dense)6.dp else gap)){
@@ -229,9 +233,11 @@ private val clockFormat=DateTimeFormatter.ofPattern("HH:mm")
 }
 
 @Composable private fun JobPanel(r:Report,online:Boolean,message:String,ready:Boolean,mod:Modifier,
-                                  send:(String,String)->Unit,settings:()->Unit,preview:()->Unit) {
+                                  send:(String,String)->Unit,settings:()->Unit,preview:()->Unit,
+                                  repeatPanel:@Composable (()->Unit)->Unit) {
     var detail by remember{mutableStateOf(false)}
-    val name=r.name.ifBlank{when{r.printing->"当前任务";r.state=="FINISH"->"上次打印";else->"暂无打印任务"}}
+    var history by remember{mutableStateOf(false)}
+    val name=r.name.ifBlank{r.gcodeFile.substringAfterLast('/')}.ifBlank{when{r.printing->"当前任务";r.state=="FINISH"->"上次打印";else->"暂无打印任务"}}
     val completed=r.state=="FINISH"
     val layers="${r.layer?:"–"} / ${r.layers?:"–"}"
     val left=r.left
@@ -252,7 +258,7 @@ private val clockFormat=DateTimeFormatter.ofPattern("HH:mm")
             .verticalScroll(rememberScrollState()).heightIn(min=body),
             verticalArrangement=Arrangement.SpaceBetween){
             if(online){
-                Row(Modifier.fillMaxWidth().clickable{detail=true}.heightIn(min=if(tall)58.dp else 36.dp),
+                Row(Modifier.fillMaxWidth().clickable{history=false;detail=true}.heightIn(min=if(tall)58.dp else 36.dp),
                     verticalAlignment=Alignment.CenterVertically){
                     Txt(when{
                         r.failedUnload -> "AMS 退料失败"
@@ -277,7 +283,7 @@ private val clockFormat=DateTimeFormatter.ofPattern("HH:mm")
                         modifier=Modifier.fillMaxWidth().height(if(tall)14.dp else 10.dp).clip(CircleShape),
                         color=Mint,trackColor=Color(0xFF607085),gapSize=0.dp,drawStopIndicator={})
                 }
-                if(completed)FinishStats(r.timing,tall,tight){detail=true}
+                if(completed)FinishStats(r.timing,tall,tight){history=true;detail=true}
                 else Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween,verticalAlignment=Alignment.CenterVertically){
                     Txt(finish,if(tall)24 else if(tight)17 else 19,White,true)
                     Txt(layers,if(tall)23 else if(tight)16 else 18,Muted,true)
@@ -289,7 +295,7 @@ private val clockFormat=DateTimeFormatter.ofPattern("HH:mm")
                     Txt("局域网打印机",if(tall)26 else 18,Muted,true)
                 }
                 Column(verticalArrangement=Arrangement.spacedBy(5.dp)){
-                    Txt(if(ready)message else "连接拓竹 P1S",if(tall)38 else if(tight)25 else 30,White,true,lines=2)
+                    Txt(if(ready)message else "连接拓竹打印机",if(tall)38 else if(tight)25 else 30,White,true,lines=2)
                     Txt(if(ready)"检查打印机和网络，将自动重试" else "可自动查找，备好 8 位访问码",if(tall)23 else 17,Muted,lines=2)
                 }
                 Row(horizontalArrangement=Arrangement.spacedBy(8.dp)){
@@ -299,8 +305,21 @@ private val clockFormat=DateTimeFormatter.ofPattern("HH:mm")
             }
         }
     }
-    if(detail) Sheet("打印任务",{detail=false}){
+    if(!detail)return
+    val hasJob=online && (r.name.isNotBlank() || r.gcodeFile.isNotBlank()) && !r.printing
+    val repeatable=hasJob && r.manualBlock==null
+    Sheet("打印任务",{detail=false},maxWidth=if(repeatable)700.dp else 520.dp,header={
+        if(repeatable)Txt(if(history)"重打  ›" else "详情  ›",17,Blue,true,
+            Modifier.clickable{history=!history}.padding(horizontal=12.dp,vertical=10.dp))
+    }){
+        if(repeatable && !history){
+            Column(Modifier.fillMaxWidth(),verticalArrangement=Arrangement.spacedBy(7.dp)){
+                repeatPanel{detail=false}
+            }
+            return@Sheet
+        }
         Txt(name,22,White,true,lines=5)
+        if(hasJob && !repeatable)Txt("重打 · "+r.manualBlock,17,Amber,lines=2)
         Txt("当前层  ${r.layer?:"–"} / ${r.layers?:"–"}",20)
         Txt(if(r.printing)"剩余  $remaining    $finish" else finish,19,lines=2)
         if(completed || r.printing){
@@ -344,7 +363,7 @@ enum class MonitorPage(val description:String){
         .then(if(full)Modifier else Modifier.clickable(onClick=expand)),contentAlignment=Alignment.Center){
         when(page){
             MonitorPage.CAMERA -> {
-                if(bitmap!=null)Image(bitmap.asImageBitmap(),"P1S 机内画面",Modifier.fillMaxSize(),
+                if(bitmap!=null)Image(bitmap.asImageBitmap(),"打印机机内画面",Modifier.fillMaxSize(),
                     contentScale=if(full)ContentScale.Fit else ContentScale.Crop)
                 else Txt(when{
                     demo -> "演示中未连接相机"
@@ -352,7 +371,7 @@ enum class MonitorPage(val description:String){
                     else -> frame?.note?:"正在连接相机"
                 },17,Muted,true,Modifier.padding(horizontal=50.dp),lines=2)
             }
-            MonitorPage.PRINTER -> PrinterArt(app.photo,r,lamp.displayed,Modifier.fillMaxSize())
+            MonitorPage.PRINTER -> MachineView(app,if(demo)Printer() else cfg.printer,r,lamp.displayed,Modifier.fillMaxSize())
             MonitorPage.MODEL -> {
                 if(scene!=null && scene.available)ModelView(scene,full,Modifier.fillMaxSize(),r)
                 else Column(Modifier.padding(horizontal=50.dp),horizontalAlignment=Alignment.CenterHorizontally,
@@ -360,7 +379,7 @@ enum class MonitorPage(val description:String){
                     val text=when{
                         !online -> "请先连接打印机"
                         !r.printing -> "等待打印任务"
-                        else -> scene?.note?.ifBlank{null}?:"等待任务信息"
+                        else -> scene?.status?.ifBlank{null}?:"等待任务信息"
                     }
                     val busy=text.endsWith("…")
                     if(busy)CircularProgressIndicator(Modifier.size(30.dp),color=Mint)
@@ -396,7 +415,7 @@ private fun Spool?.tint()=runCatching{Color(android.graphics.Color.parseColor("#
 @Composable fun DeviceStrip(app:PanelApp,demo:Boolean,mock:MutableMap<String,Boolean>,height:Dp,open:()->Unit){
     val cfg by app.config.collectAsState()
     val readings by app.readings.collectAsState()
-    val list=if(demo)remember{listOf(Device(name="工作灯",rule=Rule.FACE),Device(name="排风扇",rule=Rule.AMS))} else cfg.devices
+    val list=if(demo)remember{listOf(Device(name="工作灯",rule=Rule.PERSON),Device(name="排风扇",rule=Rule.AMS))} else cfg.devices
     if(list.isEmpty()){
         Action("添加智能设备",Icons.Rounded.Add,Modifier.fillMaxWidth().height(height),click=open)
         return
@@ -406,8 +425,22 @@ private fun Spool?.tint()=runCatching{Color(android.graphics.Color.parseColor("#
         Row(Modifier.horizontalScroll(rememberScrollState()),horizontalArrangement=Arrangement.spacedBy(8.dp)){
             list.forEach{d->
                 val state=if(demo)Reading(mock[d.name],note="") else readings[d.key]?:Reading()
+                if(d.isMeter){
+                    val climate=state.climate
+                    Column(Modifier.width(width).fillMaxHeight().clip(card).background(SurfaceColor)
+                        .clickable(onClick=open).padding(horizontal=10.dp),verticalArrangement=Arrangement.Center){
+                        Txt(d.name,if(height>95.dp)20 else 16,Muted,true,Modifier.basicMarquee())
+                        Txt(when{
+                            state.unconfirmed -> "上次 "+(climate?.compact ?: "无数据")
+                            climate!=null -> climate.compact
+                            state.busy -> "读取中…"
+                            else -> "等待同步"
+                        },if(height>95.dp)24 else 19,if(state.unconfirmed)Amber else White,true,Modifier.basicMarquee())
+                    }
+                    return@forEach
+                }
                 val on=state.displayed
-                val tint=if(on!=true || state.unconfirmed)Muted else if(d.rule==Rule.FACE)Amber else Mint
+                val tint=if(on!=true || state.unconfirmed)Muted else if(d.rule==Rule.PERSON)Amber else Mint
                 Column(Modifier.width(width).fillMaxHeight().clip(card)
                     .background(if(on==true)tint.copy(.15f) else SurfaceColor)
                     .clickable(enabled=!state.busy){
@@ -433,37 +466,61 @@ private fun Spool?.tint()=runCatching{Color(android.graphics.Color.parseColor("#
 @Composable internal fun SpoolPage(r:Report,block:String?,online:Boolean,edit:(Spool)->Unit,choose:(Int)->Unit){
     val units=r.amsUnits
     var current by remember(r.tray,units){mutableIntStateOf(r.activeAms.takeIf{it in units}?:units.first())}
+    val numbers=r.unitSlots(current)
+    val extended=numbers.any{it !in 0..15} || r.rack!=null
     BoxWithConstraints(Modifier.fillMaxSize().padding(horizontal=12.dp).padding(bottom=12.dp)){
         val tall=maxHeight>450.dp
+        val gap=if(numbers.size>7)4.dp else if(numbers.size>4)6.dp else 10.dp
+        val selectorWidth=maxWidth*.42f
+        val width=((maxWidth-gap*(numbers.size-1))/numbers.size.coerceAtLeast(1)).coerceAtLeast(72.dp)
+        val compact=width<136.dp
+        val scroll=rememberScrollState()
+        val density=androidx.compose.ui.platform.LocalDensity.current
+        val activeIndex=numbers.indexOf(r.tray)
+        LaunchedEffect(current,activeIndex,width,scroll.maxValue){
+            if(scroll.maxValue!=Int.MAX_VALUE)scroll.scrollTo(with(density){
+                ((width+gap)*activeIndex-(maxWidth-width)/2).roundToPx().coerceAtLeast(0)
+            })
+        }
         val h=maxHeight.coerceAtLeast(282.dp)
         Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).height(h),
             verticalArrangement=Arrangement.spacedBy(10.dp)){
-            Row(Modifier.weight(1f).fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(10.dp)){
-                repeat(4){i->
-                    val n=current*4+i
+            val rack=Rack.forUnit(current)
+            if(rack!=null && numbers.size==rack.count){
+                RackCards(rack,r,online,edit,choose,Modifier.weight(1f).fillMaxWidth())
+            }else Row(Modifier.weight(1f).fillMaxWidth().horizontalScroll(scroll),horizontalArrangement=Arrangement.spacedBy(gap)){
+                numbers.forEach{n->
                     val data=r.slots.find{it.number==n}
                     val active=n==r.tray
                     val tint=data.tint()
                     val missing=!r.present(n)
-                    Column(Modifier.weight(1f).fillMaxHeight().clip(card)
+                    Column(Modifier.width(width).fillMaxHeight().clip(card)
                         .background(if(active)Color(0xFF2F4033) else SurfaceColor)
                         .border(2.dp,if(active)Mint else Color.Transparent,card)
-                        .clickable(enabled=!missing || active){choose(if(active)255 else n)}.padding(10.dp),
+                        .clickable(enabled=n.hasTrayAddress() && (!missing || active)){choose(if(active)255 else n)}
+                        .padding(if(compact)5.dp else 10.dp),
                         verticalArrangement=Arrangement.spacedBy(5.dp),horizontalAlignment=Alignment.CenterHorizontally){
                         Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically){
-                            Txt("${'A'+current}${i+1}",if(tall)26 else 19,if(active)Mint else White,true)
+                            Txt(slotName(n),if(compact)18 else if(tall)26 else 19,if(active)Mint else White,true)
                             Spacer(Modifier.weight(1f))
-                            if(active)Txt("使用中",if(tall)22 else 16,Mint,true)
+                            if(active && compact)Glyph(Icons.Rounded.CheckCircle,Mint,20,"使用中")
+                            else if(active)Txt("使用中",if(tall)22 else 16,Mint,true)
                         }
                         val spool=data?.takeIf{r.hasReel(n)}
-                        SpoolGauge(spool,tint,tall,Modifier.weight(1f).fillMaxWidth())
-                        Txt(spool?.type?.ifBlank{"未设置材质"}?:"未识别",if(tall)27 else 20,White,true)
-                        StockButton(spool,tall,online){if(spool!=null)edit(spool)}
+                        SpoolGauge(spool,tint,tall && !compact,Modifier.weight(1f).fillMaxWidth(),compact)
+                        val material=spool?.type?.ifBlank{"未设置材质"} ?: if(extended && data!=null)"空槽" else "未识别"
+                        Txt(material,if(compact)17 else if(tall)27 else 20,if(spool==null)Muted else White,true,Modifier.basicMarquee(iterations=Int.MAX_VALUE))
+                        StockButton(spool,tall && !compact,online,compact){if(spool!=null)edit(spool)}
                     }
                 }
             }
             Row(verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(8.dp)){
-                Txt(r.usageNote.ifBlank{block ?: when(r.tray){254->"外置料架";255,null->"点选料槽进料";else->"点选料槽进料 · 点当前槽退料"}},
+                Txt(r.usageNote.ifBlank{if(extended)when{
+                    !online -> "等待打印机连接"
+                    numbers.none{n->r.slots.any{it.number==n}} -> "正在获取耗材数据"
+                    r.tray in numbers -> "${slotName(requireNotNull(r.tray))} 使用中 · ${r.current.orEmpty()}"
+                    else -> "已装载 ${numbers.count{r.hasReel(it)}} / ${numbers.size}"
+                } else block ?: when(r.tray){254->"外置料架";255,null->"点选料槽进料";else->"点选料槽进料 · 点当前槽退料"}},
                     if(tall)26 else 20,if(r.current!=null)Mint else Muted,true,
                     Modifier.weight(1f).basicMarquee(iterations=Int.MAX_VALUE))
                 if(online)r.amsTemps[current]?.let{temp->
@@ -478,8 +535,53 @@ private fun Spool?.tint()=runCatching{Color(android.graphics.Color.parseColor("#
                         Txt(label,if(tall)26 else 20,White,true)
                     }
                 }
-                if(units.size>1) units.forEach{u->
-                    Action("${'A'+u}",Icons.Rounded.Album,filled=current==u){current=u}
+                if(units.size>1)Row(Modifier.widthIn(max=selectorWidth).horizontalScroll(rememberScrollState()),horizontalArrangement=Arrangement.spacedBy(6.dp)){
+                    units.forEach{u->Action(unitName(u),Icons.Rounded.Album,filled=current==u){current=u}}
+                }
+            }
+        }
+    }
+}
+
+@Composable private fun RackCards(rack:Rack,r:Report,online:Boolean,edit:(Spool)->Unit,
+                                  choose:(Int)->Unit,modifier:Modifier){
+    BoxWithConstraints(modifier){
+        val gap=if(maxWidth>=710.dp)9.dp else 6.dp
+        val columns=rack.rows.last().size
+        val width=(maxWidth-gap*(columns-1))/columns
+        val tall=maxHeight>=345.dp && width>=155.dp
+        val compact=width<128.dp
+        Column(Modifier.fillMaxSize(),verticalArrangement=Arrangement.spacedBy(gap)){
+            rack.rows.forEach{row->
+                Row(Modifier.weight(1f).fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(gap,Alignment.CenterHorizontally)){
+                    row.forEach{index->
+                        val n=rack.base+index
+                        val active=r.tray==n
+                        val data=r.slots.find{it.number==n}
+                        val spool=data?.takeIf{r.hasReel(n)}
+                        Column(Modifier.width(width).fillMaxHeight().clip(card)
+                            .background(if(active)Color(0xFF2F4033) else SurfaceColor)
+                            .border(2.dp,if(active)Mint else Color.Transparent,card)
+                            .padding(if(tall)9.dp else 5.dp),
+                            verticalArrangement=Arrangement.spacedBy(if(tall)6.dp else 3.dp)){
+                            Row(Modifier.fillMaxWidth().weight(1f)
+                                .clickable(enabled=r.present(n) || active){choose(if(active)255 else n)},
+                                verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(4.dp)){
+                                SpoolGauge(spool,spool.tint(),false,Modifier.weight(1.14f).fillMaxHeight(),!tall)
+                                Column(Modifier.weight(1f),horizontalAlignment=Alignment.CenterHorizontally){
+                                    Row(verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(3.dp)){
+                                        Txt(slotName(n),if(tall)24 else 18,if(active)Mint else if(spool!=null)White else Muted,true)
+                                        if(active)Glyph(Icons.Rounded.CheckCircle,Mint,if(tall)20 else 15,"使用中")
+                                    }
+                                    val material=if(data==null)"—" else if(spool==null)"空槽" else spool.type.ifBlank{"未设置"}
+                                    Txt(material,if(tall)20 else if(compact)15 else 17,if(spool==null)Muted else White,true,
+                                        Modifier.basicMarquee(iterations=Int.MAX_VALUE))
+                                }
+                            }
+                            if(spool!=null)StockButton(spool,tall,online,compact,short=!tall){edit(spool)}
+                            else Spacer(Modifier.height(if(tall)54.dp else 38.dp))
+                        }
+                    }
                 }
             }
         }

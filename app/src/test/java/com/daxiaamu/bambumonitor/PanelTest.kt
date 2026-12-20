@@ -8,6 +8,212 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
 class PanelTest {
+    @Test fun meterSpecsSurviveConfigAndCannotToggle(){
+        assertEquals(104,hygrometers.size)
+        val d=Device(route=Route.MI,id="test",model="xiaomi.sensor_ht.3prog",rule=Rule.PERSON)
+        assertEquals(Hygrometer(7,1001,1002),Config.decode(Config(devices=listOf(d)).encode()).devices.single().meter)
+        assertTrue(d.isMeter)
+        assertFalse(d.copy(route=Route.HA).isMeter)
+        assertFalse(d.copy(model="zhimi.fan.1").isMeter)
+        assertEquals(d.identity,d.copy(pi=5).identity)
+        assertNull(Automation().decide(d,42,true,null))
+        assertThrows(DeviceError::class.java){Xiaomi("{}").state(d,true)}
+        assertThrows(DeviceError::class.java){Xiaomi("{}").state(d,false)}
+    }
+    @Test fun cloudMeterBatchUsesExactDeviceAndProperty(){
+        val a=Device(route=Route.MI,id="a",model="miaomiaoce.sensor_ht.t2")
+        val b=Device(route=Route.MI,id="b",model="kongke.sensor_ht.humi")
+        val c=Device(route=Route.MI,id="c",model="miaomiaoce.sensor_ht.t6")
+        val readings=readClimates(listOf(a,b,c,Device(route=Route.MI,id="light"))){req->
+            assertEquals(1,req.getInt("datasource"))
+            val params=req.getJSONArray("params").objects()
+            assertEquals(6,params.size)
+            assertTrue(params.none{it.has("value")})
+            assertEquals(listOf(1,2,2,1,1001,1008),params.map{it.getInt("piid")})
+            assertEquals(listOf(2,2,2,2,3,3),params.map{it.getInt("siid")})
+            val values=listOf(-5.2,0,"22.5","100",21,46.5)
+            JSONArray(params.mapIndexed{i,p->p.put("code",0).put("value",values[i]).put("updateTime",1700000000)}.reversed())
+        }
+        assertEquals("-5.2°C   0%",readings[a.key]?.compact)
+        assertEquals("22.5°C   100%",readings[b.key]?.compact)
+        assertEquals("21.0°C   46.5%",readings[c.key]?.compact)
+        assertEquals(1700000000000L,readings[c.key]?.reported)
+    }
+    @Test fun missingValuesAreNotZeroAndOneBadDeviceDoesNotHideOthers(){
+        val ds=(0..9).map{Device(route=Route.MI,id=it.toString(),model="lumi.weather.v1")}
+        var calls=0
+        val results=readClimates(ds){req->
+            calls++
+            if(calls==2)throw java.io.IOException()
+            val rows=req.getJSONArray("params").objects()
+            JSONArray(listOf(rows[0].put("code",0).put("value",0),rows[1].put("code",0).put("value",101),
+                rows[2].put("code",0).put("value",true),rows[3].put("code",-1).put("value",0),
+                rows[4].put("code",0).put("value","NaN"),rows[5].put("code",0).put("value",50)))
+        }
+        assertEquals(2,calls)
+        assertEquals(10,results.size)
+        assertEquals("0.0°C   —%",results[ds[0].key]?.compact)
+        assertFalse(results.getValue(ds[1].key).available)
+        assertEquals("—°C   50%",results[ds[2].key]?.compact)
+        assertFalse(results.getValue(ds.last().key).available)
+    }
+    @Test fun rackSlotReportsAndDeltas(){
+        assertEquals(listOf(listOf(1,3,5),listOf(0,2,4,6)),Rack.P3C.rows)
+        assertEquals(listOf(listOf(1,3,5,7),listOf(0,2,4,6,8)),Rack.H3C.rows)
+        for(layout in Rack.entries){
+            val first=layout.base
+            val last=first+layout.count-1
+            val wire=(layout.unit shl 8)+layout.count-1
+            val trays=JSONArray(List(layout.count){i->json("id" to i.toString(),"tray_type" to if(i==0)"ABS" else "PLA",
+                "tray_color" to "AABBCCFF","remain" to 57,"tray_weight" to 1000)})
+            fun frame(t:JSONArray)=json("ams" to json("ams_exist_bits" to "0","tray_exist_bits" to "0",
+                "ams" to JSONArray().put(json("id" to layout.unit.toString(),"tray" to t,
+                    "zone_info" to JSONArray().put(json("zone_id" to 0,"humidity_raw" to "23","temp" to 29.5))))))
+            val raw=frame(trays).put("mapping",JSONArray(listOf(wire,65535)))
+            raw.put("device",json("extruder" to json("info" to JSONArray().put(json("id" to 0,"snow" to wire)))))
+            val r=Report().merge(raw)
+            assertEquals(layout,Printer(serial=layout.prefix+"000000000000").rack)
+            assertEquals(layout,r.rack)
+            assertEquals(listOf(layout.unit),r.amsUnits)
+            assertEquals((first..last).toList(),r.unitSlots(layout.unit))
+            assertEquals(last,r.tray)
+            assertEquals(listOf(last,255),r.mapping)
+            assertEquals("PLA",r.current)
+            assertEquals(23,r.amsHumidity[layout.unit]?.percent)
+            assertEquals(29.5,r.amsTemps[layout.unit])
+            assertTrue(r.hasReel(last))
+            assertEquals(570.0,r.slots.last().remainingGrams)
+            assertFalse(r.canWriteWeight(r.slots.last()))
+            val packet=JSONObject(weightPacket(r.copy(editWeight=true,state="IDLE"),r.slots.last(),1000,220,"1")).getJSONObject("print")
+            assertEquals(layout.unit,packet.getInt("ams_id"))
+            assertEquals(layout.count-1,packet.getInt("slot_id"))
+            val change=r.merge(frame(JSONArray().put(json("id" to layout.count-1,"remain" to 52))))
+            assertEquals(52,change.slots.last().remain)
+            assertEquals("AABBCC",change.slots.last().color)
+            assertEquals("ABS",change.merge(json("ams" to json("tray_now" to "0"))).current)
+            val clear=change.merge(frame(JSONArray().put(json("id" to layout.count-1,"tray_type" to ""))))
+            assertFalse(clear.hasReel(last))
+            assertNull(clear.current)
+            assertTrue(clear.hasReel(first))
+            assertTrue(clear.merge(frame(JSONArray())).slots.isEmpty())
+        }
+    }
+    @Test fun emptyRackPlaceholdersAndUnmeasuredSpools(){
+        val report=Report().merge(JSONObject("""{"ams":{"tray_now":"2","ams":[{"id":"33","tray":[
+            {"id":"2","tray_type":"PETG","tray_weight":1000,"remain_g":0,"remain":0},
+            {"id":"3","tray_type":"PLA","tray_weight":1000,"remain_g":0,"remain":75},
+            {"id":"4","tray_type":"PLA-S","tray_weight":500,"remain_g":486},
+            {"id":"5","tray_type":"","tray_color":"00000000","remain_g":-1,"remain":-1},
+            {"id":"6","tray_type":"","tray_color":"000000FF","remain_g":0,"remain":0}
+        ]}]}}"""))
+        assertEquals("PETG",report.current)
+        assertTrue(report.hasReel(39))
+        assertNull(report.filament?.remainingGrams)
+        assertNull(report.filament?.remainingPercent)
+        assertEquals(750.0,report.slots[1].remainingGrams)
+        assertEquals(486.0,report.slots[2].remainingGrams)
+        assertFalse(report.hasReel(42))
+        assertFalse(report.hasReel(43))
+        val book=FilamentBook()
+        book.set(report.slots.first(),Stock(1000,0.0))
+        assertEquals(0.0,book.decorate(report).filament?.remainingGrams)
+    }
+    @Test fun extraSlotsKeepUnitAndIndex(){
+        fun group(unit:Int,slot:Int)=json("id" to unit,"tray" to JSONArray().put(json("id" to slot,"tray_type" to "PETG")))
+        val r=Report().merge(json("ams" to json("ams" to JSONArray(listOf(group(0,4),group(1,0),group(33,4),group(44,4),group(128,0))))))
+        assertEquals(5,r.slots.size)
+        assertEquals(4,slotNumber(1,0))
+        assertEquals(41,slotNumber(33,4))
+        assertEquals(5,r.unitSlots(0).size)
+        assertEquals(44,slotUnit(r.unitSlots(44).single()))
+        assertEquals(4,slotIndex(r.unitSlots(44).single()))
+        assertEquals(128,r.unitSlots(128).single())
+        assertTrue(r.slots.all{r.hasReel(it.number)})
+        val delta=r.merge(json("ams" to json("ams_exist_bits" to "1")))
+        assertFalse(delta.hasReel(4))
+        assertTrue(delta.hasReel(41))
+        assertEquals("T5",slotName(41))
+    }
+    // A 144 mm grille, with 0.8 mm gaps, a narrow lip and four hollow bosses.
+    private fun grille()=buildString {
+        append("M83\n; LINE_WIDTH: 0.4\n; LAYER_HEIGHT: 0.2\n")
+        fun box(x:Double,y:Double,w:Double,h:Double) {
+            append("G0 X$x Y$y\nG1 X${x+w} E1\nG1 Y${y+h} E1\nG1 X$x E1\nG1 Y$y E1\n")
+        }
+        repeat(100){ k->
+            append("; CHANGE_LAYER\nG0 Z${(k+1)*.2}\n")
+            if(k<28) {
+                repeat(10){i->val d=i*.4;box(20+d,20+d,144-2*d,78-2*d)}
+                for(i in 0 until 56) {
+                    for(j in 0..1) box(42+i*1.8+j*.4,24+j*.4,.6-j*.4,70-j*.8)
+                }
+                for(i in 0 until 45)for(x in listOf(24.0,142.0))
+                    append("G0 X${x+i*.4} Y24\nG1 Y94 E1\n")
+            }
+            if(k in 28..34)repeat(3){i->val d=i*.4;box(21+d,21+d,142-2*d,76-2*d)}
+            if(k>=28)for(x in listOf(33,151))for(y in listOf(34,84))
+                repeat(if(k>86)10 else 6){i->
+                    val r=4.0+i*.4
+                    append("G0 X${x+r} Y$y\nG3 I-$r J0 E1\n")
+                }
+        }
+    }
+    @Test fun filamentBuffersKeepToolsGapsAndPrintBoundary(){
+        // Three identical walls, followed by a new tool and a vertical gap.
+        val paths=Extrusions.allocate(5)!!
+        for(i in listOf(1,2,3,4,6))
+            paths.add(10.0,10.0,30.0,10.0,i*.2,.42,.2,if(i<=3)0 else 1)
+        val all=paths.geometry().apply{compact(paths.levels-1)}
+        assertEquals(3,all.count)
+        assertEquals(3,all.printed(paths.levels-1))
+        val partial=paths.geometry().apply{compact(0)}
+        assertEquals(4,partial.count)
+        assertEquals(1,partial.printed(0))
+        assertEquals(0,partial.printed(-1))
+        val buf=partial.vertices(0,4,intArrayOf(0x123456,0x88aabb))
+        assertEquals(4*8*16,buf.remaining())
+        assertEquals(0x12,buf.get(12).toInt() and 255)
+        assertEquals(0x88,buf.get(2*8*16+12).toInt() and 255)
+        // The next wall starts exactly at the surface of the printed part.
+        assertEquals(buf.getShort(4*16+4),buf.getShort(8*16+4))
+        assertTrue(buf.getShort(3*8*16+4)>buf.getShort((2*8+4)*16+4))
+        val indices=PrintGeometry.indices(PrintGeometry.BATCH).asShortBuffer()
+        assertEquals(8192*36,indices.remaining())
+        assertEquals(65535,indices.get(indices.limit()-1).toInt() and 65535)
+    }
+
+    @Test fun previewGrille(){
+        val part=parseModel(grille())!!
+        assertEquals(100,part.layerTop.size)
+        val cut=part.level(28,100,null)
+        val mesh=part.paths.geometry()
+        val before=mesh.vertexBytes
+        mesh.compact(cut)
+        assertTrue(mesh.vertexBytes<before)
+        assertTrue(mesh.printed(cut) in 1 until mesh.count)
+        val normal=mesh.unitsPerPixel(1200,760,0f,1.52f,1f)
+        assertEquals(normal/3.5,mesh.unitsPerPixel(1200,760,0f,1.52f,3.5f),1e-8)
+        // Cross the uploaded prism footprints through the middle of the grille.
+        val intervals=mutableListOf<Pair<Int,Int>>()
+        val stride=PrintGeometry.STRIDE
+        for(i in 0 until mesh.printed(cut) step PrintGeometry.BATCH){
+            val n=minOf(mesh.printed(cut)-i,PrintGeometry.BATCH)
+            val buf=mesh.vertices(i,n,intArrayOf(0x55d6bd))
+            for(j in 0 until n){
+                val corners=(0..3).map{(j*8+it)*stride}
+                if(corners.minOf{buf.getShort(it+2).toInt()}<=0 && corners.maxOf{buf.getShort(it+2).toInt()}>=0)
+                    intervals+=corners.minOf{buf.getShort(it).toInt()} to corners.maxOf{buf.getShort(it).toInt()}
+            }
+        }
+        var end=Int.MIN_VALUE
+        var slots=0
+        for((x0,x1) in intervals.sortedBy{it.first}){
+            if(end!=Int.MIN_VALUE && x0-end>200)slots++
+            end=maxOf(end,x1)
+        }
+        assertEquals(55,slots)
+    }
+
     @Test fun monitorViewsAndProgress(){
         for(page in MonitorPage.entries){
             assertEquals(page,page.turn(1).turn(1).turn(1))
@@ -15,83 +221,68 @@ class PanelTest {
             assertEquals(page,page.turn(1).turn(-1))
         }
         assertNull(MonitorPage.read("unknown"))
-        val part=cloud("M83\nG1 X20 Y20\n; CHANGE_LAYER\nG1 X30 E1 Z0.2\n; CHANGE_LAYER\nG1 X20 E1 Z0.6\n; CHANGE_LAYER\nG1 X30 E1 Z1.0")!!
+        val part=parseModel("M83\nG1 X20 Y20\n; CHANGE_LAYER\nG1 X30 E1 Z0.2\n; CHANGE_LAYER\nG1 X20 E1 Z0.6\n; CHANGE_LAYER\nG1 X30 E1 Z1.0")!!
         assertEquals(0,part.level(1,3,90))
-        assertEquals(part.nz-1,part.level(3,3,100))
-        val palette=ModelPreview().palette
-        val vase=Cloud.vase
-        val rendering=vase.render(320,240,.55f,.4f,palette,vase.level(200,400,50))
-        assertTrue(rendering.any{it ushr 24==135})
-        assertTrue(rendering.any{it ushr 24==255})
-    }
-    @Test fun modelFrontFollowsDrag(){
-        // Track a red marker on the near face in screen coordinates.
-        val cube=Cloud.surface(32,32,32,ByteArray(32*32*32){i->
-            if(i/32%32==0 && i%32 in 12..19 && i/1024 in 12..19)2 else 1
-        })!!
-        val start=ViewAngle(0f,0f)
-        fun marker(dx:Float,dy:Float):Pair<Double,Double>{
-            val view=start.drag(dx,dy,320,240)
-            val frame=cube.render(320,240,view.yaw,view.pitch,intArrayOf(0x0033ff,0xff1100))
-            val red=frame.indices.filter{((frame[it] ushr 16) and 255)>(frame[it] and 255)}
-            assertTrue(red.isNotEmpty())
-            return red.map{it%320}.average() to red.map{it/320}.average()
-        }
-        val (x,y)=marker(0f,0f)
-        assertTrue(marker(18f,0f).first>x && marker(-18f,0f).first<x)
-        assertTrue(marker(0f,18f).second>y && marker(0f,-18f).second<y)
-    }
-    @Test fun smoothSurfaceAndHole(){
-        val plate=Cloud.sample(1)
-        val pixels=plate.render(778,576,.55f,.4f,ModelPreview().palette)
-        val patch=(130..195).flatMap{y->(360..480).map{x->pixels[y*778+x]}}
-        assertTrue(patch.all{it ushr 24==255})
-        assertTrue(patch.map{it and 255}.let{it.max()-it.min()}<=5)
-        assertEquals(0,pixels[139*778+327]) // through hole
-        assertEquals(0,pixels[194*778+579])
+        assertEquals(part.lastLevel,part.level(3,3,100))
+        assertEquals(80,part.level(2,3,20))
+        assertEquals(-1,part.level(0,3,90))
     }
 
-    @Test fun thinWallsKeepMaterialAndCut(){
-        // Single voxel wall viewed head-on. Neither the smoothing step nor
-        // clipping at the halfway point should punch holes or mix filaments.
-        val wall=Cloud.surface(80,1,80,ByteArray(80*80){if(it%80<40)1 else 2})!!
-        val palette=intArrayOf(0xff1100,0x0011ff)
-        val frame=wall.render(360,360,0f,0f,palette,39)
-        for(y in 40..320)for(x in 40..320){
-            val p=frame[360*y+x]
-            assertEquals(if(y<180)135 else 255,p ushr 24)
-            if(y>=180 && x!=180)assertEquals(x<180,((p ushr 16) and 255)>(p and 255))
+    @Test fun demoPlatesHaveRealLayerCuts(){
+        for(which in 0..3){
+            val model=DemoModels.sample(which)!!
+            assertTrue(model.layerTop.asList().zipWithNext().all{it.second>it.first})
+            val cut=model.level(null,null,50)
+            val mesh=model.paths.geometry().apply{compact(cut)}
+            assertTrue(mesh.printed(cut) in 1 until mesh.count)
+            assertEquals(mesh.count,mesh.printed(model.lastLevel))
+            assertTrue(mesh.vertexBytes<12*1024*1024)
         }
-        val solid=Cloud.surface(32,32,32,ByteArray(32768){1})!!
-        val cut=solid.render(300,300,.55f,1.5f,palette,15)
-        for(y in 110..190)for(x in 110..190)assertEquals(255,cut[300*y+x] ushr 24)
+    }
+
+    @Test fun modelFrontFollowsDrag(){
+        val front=ViewAngle(0f,0f)
+        assertTrue(front.drag(18f,0f,320,240).yaw<0f)
+        assertTrue(front.drag(-18f,0f,320,240).yaw>0f)
+        assertTrue(front.drag(0f,18f,320,240).pitch>0f)
+        assertTrue(front.drag(0f,-18f,320,240).pitch<0f)
     }
 
     @Test fun thinArcPerimetersAreContinuous(){
-        val model=cloud(buildString{
+        val model=parseModel(buildString{
             append("M83\n")
             repeat(340){k->
                 val r=44+kotlin.math.sin(k*.018)*6
                 append("; CHANGE_LAYER\nG0 Z${k*.2+.2}\nG0 X${120+r} Y120\nG2 I-$r J0 E3\n")
             }
         })!!
-        val pixels=model.render(520,440,.55f,.4f,intArrayOf(0x53d9c2))
-        var spikes=0
-        for(y in 190..310)for(x in 150..370){
-            val i=y*520+x
-            assertEquals(255,pixels[i] ushr 24)
-            if(kotlin.math.abs((pixels[i] and 255)-(pixels[i+1] and 255))>30)spikes++
+        val mesh=model.paths.geometry()
+        val n=mesh.printed(model.layerTop.first())
+        val buf=mesh.vertices(0,n,intArrayOf(0x53d9c2))
+        assertTrue(n>=96)
+        for(i in 0 until n){
+            val current=i*8*PrintGeometry.STRIDE
+            val next=(i+1)%n*8*PrintGeometry.STRIDE
+            for(axis in 0..1){
+                assertEquals(buf.getShort(current+3*PrintGeometry.STRIDE+2*axis),buf.getShort(next+2*axis))
+                assertEquals(buf.getShort(current+2*PrintGeometry.STRIDE+2*axis),buf.getShort(next+PrintGeometry.STRIDE+2*axis))
+            }
         }
-        assertTrue("speckles in the single perimeter wall: $spikes",spikes<25)
     }
 
-    @Test fun complexSurfaceFallback(){
-        val n=150
-        val stack=Cloud.surface(n,n,21,ByteArray(n*n*21){if(it/(n*n)%2==0)1 else 0})!!
-        val pixels=stack.render(400,320,.6f,.42f,intArrayOf(0x53d9c2),9)
-        assertTrue(pixels.count{it ushr 24==255}>2000)
-        assertTrue(pixels.count{it ushr 24==135}>500)
-        assertEquals(0,pixels.first())
+    @Test fun unavailablePreviewDoesNotAdvertiseRotation(){
+        assertNull(Extrusions.allocate(1_500_001))
+        val print=DemoModels.sample(1)!!
+        val preview=ModelPreview(Plate(1,thumb=byteArrayOf(1)),print)
+        assertTrue(preview.interactive)
+        preview.issue="当前无法显示 3D 预览"
+        assertTrue(preview.available)
+        assertFalse(preview.interactive)
+        assertEquals("切片预览",preview.status)
+        val raw=ModelPreview(Plate(0),print)
+        raw.issue=preview.issue
+        assertFalse(raw.available)
+        assertEquals(preview.issue,raw.status)
     }
 
     @Test fun ongoingPrinterNotification(){
@@ -114,6 +305,102 @@ class PanelTest {
         }
         assertFalse(Config.decode("""{"monitor":true}""").printer.ready)
     }
+    @Test fun internalHistoryRequiresSafeSliceAndExactPlate(){
+        val source=json("file_lists" to JSONArray(listOf(
+            json("path" to "/userdata/model/history/支架.3mf","size" to 1200),
+            json("path" to "/userdata/model/history/../other.3mf","size" to 100),
+            json("path" to "/media/usb0/支架.3mf","size" to 100),
+            json("path" to "/userdata/model/history/unknown.gcode","size" to 100),
+            json("path" to "/userdata/model/history/missing.3mf","size" to 0))))
+        val files=historyItems(source)
+        val item=files.single()
+        assertTrue(item.internalStorage)
+        val r=Report(name="支架",state="FINISH",gcodeFile="/data/Metadata/plate_2.gcode",rack=Rack.P3C)
+        assertEquals(item,r.modelKey().reprintFile(files))
+        val plan=reprintPlan(item,Plate(2),r,null)
+        val print=JSONObject(plan.packet(r,"1",r.reprintKey())).getJSONObject("print")
+        assertEquals("brtc://emmc/支架.3mf",print.getString("url"))
+        assertEquals("Metadata/plate_2.gcode",print.getString("param"))
+        val binary=byteArrayOf(10,32,0,10,123,-1)
+        for(separator in listOf("\n\n","\r\n\r\n")){
+            val data=(json("name" to "a}b{c","result" to 1).toString()+separator).toByteArray()+binary
+            val (head,pos)=mediaHeader(data)
+            assertEquals(1,head.getInt("result"))
+            assertArrayEquals(binary,data.copyOfRange(pos,data.size))
+        }
+        assertThrows(DeviceError::class.java){mediaHeader("{".toByteArray())}
+    }
+
+    @Test fun repeatNeedsAnUnambiguousFileAndPlate(){
+        val item=CardItem("/cache/支架.gcode.3mf",false,350)
+        val other=item.copy(path="/支架.gcode.3mf")
+        val key=ModelKey("支架","Metadata/plate_2.gcode",2,"15",123L)
+        assertEquals(item,key.reprintFile(listOf(item)))
+        assertNull(key.reprintFile(listOf(item,other)))
+        assertNull(key.reprintFile(listOf(item.copy(path="/cache/支架.gcode"))))
+        assertNull(key.copy(index=3).reprintFile(listOf(item)))
+        val direct=key.copy(file="ftp://cache/支架.gcode.3mf")
+        assertEquals(item,direct.reprintFile(listOf(item,other)))
+        assertNull(direct.reprintFile(listOf(other)))
+        assertNull(direct.copy(file="/sdcard/../支架.gcode.3mf").reprintFile(listOf(other)))
+        val plates=listOf(Plate(1),Plate(2))
+        assertEquals(2,key.select(plates)?.number)
+        assertNull(key.copy(file="",index=null).select(plates))
+    }
+
+    @Test fun repeatUsesLiveSlotsAndOriginalSettings(){
+        val item=CardItem("/cache/支架.gcode.3mf",false,350)
+        val plate=Plate(2,listOf(Material(1,"PLA","ABCDEF"),Material(3,"PETG","555555")),3)
+        for(rack in Rack.entries){
+            val slots=listOf(Spool(rack.base,"PLA","ABCDEF"),Spool(rack.base+2,"PETG","555555"))
+            val r=Report(state="FINISH",name="支架",amsState=0,rack=rack,slots=slots,mapping=listOf(0,-1,2))
+            val plan=reprintPlan(item,plate,r,null)
+            assertNull(plan.blocked(r))
+            assertEquals(slots[1],plan.mapping[3])
+            val packet=JSONObject(plan.packet(r,"1")).getJSONObject("print")
+            assertEquals("Metadata/plate_2.gcode",packet.getString("param"))
+            assertEquals(rack.unit,packet.getJSONArray("ams_mapping2").getJSONObject(2).getInt("ams_id"))
+            assertEquals(2,packet.getJSONArray("ams_mapping2").getJSONObject(2).getInt("slot_id"))
+            assertNotNull(plan.blocked(r.copy(state="RUNNING")))
+            assertNotNull(plan.blocked(r.copy(state="PAUSE")))
+            assertNotNull(plan.blocked(r.copy(amsState=256)))
+            assertNotNull(plan.blocked(r.copy(slots=slots.take(1))))
+            assertNotNull(plan.blocked(r.copy(error=15)))
+            val stopped=r.copy(state="FAILED")
+            val key=stopped.reprintKey()
+            assertNotNull(plan.blocked(stopped))
+            assertNull(plan.blocked(stopped,key))
+            assertNotNull(plan.blocked(stopped.copy(error=1234),key))
+            assertNotNull(plan.blocked(stopped.copy(amsState=256),key))
+            assertNotNull(plan.blocked(stopped.copy(taskId="new"),key))
+            assertNotNull(plan.blocked(stopped.copy(state="RUNNING"),key))
+            assertThrows(IllegalStateException::class.java){plan.packet(stopped.copy(error=1234),"2",key)}
+            assertNotEquals(r.reprintKey(),r.copy(taskId="new").reprintKey())
+            assertNotEquals(r.reprintKey(),r.copy(connectionId=4).reprintKey())
+            val last=plan.copy(level=false,timelapse=true)
+            val restored=reprintPlan(item,plate,r.copy(mapping=emptyList()),last)
+            assertEquals(last,restored)
+            val book=FilamentBook()
+            book.planned(last,emptyList(),1000)
+            assertNull(book.confirmedPlan)
+            book.observe(r.copy(state="RUNNING",plateIndex=2),1100)
+            book.observe(r,1200)
+            assertEquals(last,book.confirmedPlan)
+            book.observe(r.copy(state="PREPARE",name="test"),1250)
+            assertNull(book.confirmedPlan)
+        }
+    }
+
+    @Test fun repeatDoesNotGuessAmbiguousMaterial(){
+        val item=CardItem("/test.3mf",false,350)
+        val plate=Plate(2,listOf(Material(1,"PLA","ABCDEF")),1)
+        val r=Report(state="IDLE",kind=PrinterKind.P1S,slots=listOf(Spool(0,"PLA","ABCDEF"),Spool(1,"PLA","ABCDEF")),amsState=0)
+        assertNotNull(reprintPlan(item,plate,r,null).blocked(r))
+        assertFalse(reprintPlan(item,plate,r.copy(mapping=listOf(-1)),null).ams)
+        val raw=reprintPlan(item.copy(path="/test.gcode"),Plate(0),r,null)
+        assertEquals("gcode_file",JSONObject(raw.packet(r,"2")).getJSONObject("print").getString("command"))
+    }
+
     @Test fun modelSource(){
         val files=listOf(CardItem("/cache/支架.gcode.3mf",false,43),CardItem("/cache/另一件.3mf",false,71))
         val old=Report(state="FINISH",name="旧文件",plateIndex=3,gcodeFile="/旧文件.3mf")
@@ -137,21 +424,31 @@ class PanelTest {
         assertFalse(sent.matches(sub.copy(plateIndex=1).modelKey(),2000))
         assertFalse(sent.matches(sub.modelKey(),130000))
     }
-    private fun cloud(s:String)=Toolpath().build{s.byteInputStream()}
+    private fun parseModel(s:String)=Toolpath().build{s.byteInputStream()}
     @Test fun deposition(){
         val prelude="M83\nG1 X1 Y1 Z0.2\nG1 X250 E12\n; CHANGE_LAYER\n; FEATURE: Skirt\nG1 Y250 E12\n; FEATURE: Outer wall\n"
         val square="G0 X100 Y100\nG1 X125 E1\nG1 Y125 E1\nG1 X100 E1\nG1 Y100 E1\n"
-        val part=cloud(prelude+square+"G1 X220 Y220 E-0.5\nG0 X255 Y255")!!
-        assertEquals(212,part.nx)
-        assertEquals(212,part.ny)
-        assertEquals(1,part.nz)
-        assertNull(cloud("G28\nG1 X10 Y10\nG1 Y20 E-1\n"))
-        val abs=cloud("M82\nG92 E0\nG0 X1 Y1\nG1 X26 E1\nG1 Y220 E0.2\n")!!
-        assertEquals(1,abs.ny)
-        val circle=cloud("G90\nM83\nG1 X120 Y100 Z0.2\nT2\nG2 I-20 J0 E4")!!
-        assertTrue(circle.ny>=210 && circle.points.all{it ushr 24==2})
-        val rel=cloud("G90\nM83\nG0 X50 Y50\nG91\nG1X10E1\nG1Y10E1")!!
-        assertEquals(rel.nx,rel.ny)
+        val part=parseModel(prelude+square+"G1 X220 Y220 E-0.5\nG0 X255 Y255")!!
+        assertEquals(25.42f,part.paths.geometry().sx/200,.001f)
+        assertEquals(25.42f,part.paths.geometry().sy/200,.001f)
+        assertEquals(0,part.lastLevel)
+        assertNull(parseModel("G28\nG1 X10 Y10\nG1 Y20 E-1\n"))
+        val abs=parseModel("M82\nG92 E0\nG0 X1 Y1\nG1 X26 E1\nG1 Y220 E0.2\n")!!
+        assertEquals(.42f,abs.paths.geometry().sy/200,.001f)
+        val circle=parseModel("G90\nM83\nG1 X120 Y100 Z0.2\nT2\nG2 I-20 J0 E4")!!
+        assertEquals(40.42f,circle.paths.geometry().sy/200,.02f)
+        verifyBlueTool(circle)
+        val rel=parseModel("G90\nM83\nG0 X50 Y50\nG91\nG1X10E1\nG1Y10E1")!!
+        assertEquals(rel.paths.geometry().sx,rel.paths.geometry().sy)
+    }
+    private fun verifyBlueTool(model:PrintModel){
+        val mesh=model.paths.geometry()
+        assertTrue(mesh.count>0)
+        val buf=mesh.vertices(0,mesh.count,intArrayOf(0xff0000,0x00ff00,0x0000ff))
+        for(i in 12 until buf.limit() step PrintGeometry.STRIDE){
+            assertEquals(0,buf.getShort(i).toInt())
+            assertEquals(255,buf.get(i+2).toInt() and 255)
+        }
     }
     @Test fun slicedPreview()=kotlinx.coroutines.runBlocking{
         val tmp=java.io.File.createTempFile("preview",".3mf")
@@ -164,14 +461,10 @@ class PanelTest {
                 }
             }
             val plates=Slices.read(tmp)
-            val cloud=readModel(tmp,plates[1])!!
-            assertTrue(cloud.points.all{it ushr 24==2})
+            val parsed=readModel(tmp,plates[1])!!
+            verifyBlueTool(parsed)
             assertNull(readModel(tmp,Plate(3)))
-            val palette=ModelPreview(plates[1]).palette
-            val model=Cloud.sample(1)
-            val front=model.render(360,260,.6f,.4f,palette)
-            assertTrue(front.count{it!=0}>10000)
-            assertFalse(front.contentEquals(model.render(360,260,1.8f,.5f,palette)))
+            assertEquals(1,parsed.paths.geometry().count)
         }finally{tmp.delete()}
     }
     private val t=1_800_000_000_000L
@@ -256,7 +549,7 @@ class PanelTest {
         assertEquals(PrintTiming(),next.update(run.copy(state="FAILED"),json(),t+70000,true))
         assertNull(saved)
     }
-    private val ready=Report(state="FINISH",nozzle=222.0,homeBits=7,amsState=768,tray=0,
+    private val ready=Report(kind=PrinterKind.P1S,state="FINISH",nozzle=222.0,homeBits=7,amsState=768,tray=0,
         slots=listOf(Spool(0,"PLA","FE4321",90,190,230),Spool(5,"PETG","112233",48,230,260)))
     private fun encode(action:Manual,r:Report=ready)=JSONObject(action.packet(r,"7")).getJSONObject("print")
     @Test fun chamberFeedback(){
@@ -510,6 +803,117 @@ class PanelTest {
         assertNull(cache.get(q,"/cache"))
     }
 
+    @Test fun cardAccessByModel(){
+        val p=Printer("192.168.1.23","01P00A123456789","12345678")
+        p.requireCard(true)
+        assertTrue(p.canStartFile)
+        for((prefix,id,title) in listOf(Triple("039","N2S","A1"),Triple("030","N1","A1 mini"))){
+            val a=p.copy(serial=prefix+"00A123456789")
+            val found=FoundPrinter(a.ip,a.serial,"工作台",id)
+            assertEquals(title,found.modelName)
+            assertEquals(title,found.copy(sn="").modelName)
+            assertEquals(title,found.copy(model="").modelName)
+            assertEquals(a.kind,found.kind)
+            a.requireCard(true)
+            assertTrue(found.compatible)
+            assertTrue(a.canStartFile)
+            assertThrows(DeviceError::class.java){a.requireCard(false)}
+            assertThrows(DeviceError::class.java){a.copy(code="").requireCard(true)}
+        }
+        for(prefix in listOf("331","32X","999")){
+            val other=p.copy(serial=prefix+"00A123456789")
+            other.requireCard(true)
+            assertTrue(other.canStartFile)
+            assertThrows(DeviceError::class.java){other.requireCard(false)}
+            assertThrows(DeviceError::class.java){other.copy(code="").requireCard(true)}
+        }
+    }
+
+    @Test fun rackCommandAddressesAndPrintGuards(){
+        for(layout in Rack.entries){
+            val last=layout.base+layout.count-1
+            val spool=Spool(last,"PLA","FFAA00",low=190,high=230)
+            val r=ready.copy(kind=null,rack=layout,tray=255,slots=listOf(spool),trayMask=0,connectionId=7)
+                .merge(json("gcode_state" to "IDLE"))
+            assertEquals(7,r.connectionId)
+            assertEquals("G28\n",encode(Manual.Home,r).getString("param"))
+            val load=encode(r.change(last),r)
+            assertEquals(layout.unit,load.getInt("ams_id"))
+            assertEquals(layout.unit,load.getInt("target"))
+            assertEquals(layout.count-1,load.getInt("slot_id"))
+            val loaded=r.copy(tray=last)
+            val unload=encode(loaded.change(255),loaded)
+            assertEquals(255,unload.getInt("target"))
+            assertEquals(256-layout.count,unload.getInt("slot_id"))
+            assertEquals(0,unload.getInt("extruder_id"))
+            assertEquals(210,unload.getInt("tar_temp"))
+            assertNotNull(loaded.change(255).blocked(loaded.copy(state="RUNNING")))
+            assertNotNull(Manual.Move('Z',1).blocked(loaded.copy(homeBits=0)))
+            assertNotNull(Manual.Feed(1,last).blocked(loaded.copy(nozzle=30.0)))
+            val plate=Plate(1,listOf(Material(1,"PLA","FFAA00")),1,"Bambu Lab "+layout.model)
+            val plan=PrintPlan(CardItem("/cache/a.3mf",false,500),plate,true,mapOf(1 to spool))
+            val job=JSONObject(plan.packet(r,"9")).getJSONObject("print")
+            assertEquals(last,job.getJSONArray("ams_mapping").getInt(0))
+            val pair=job.getJSONArray("ams_mapping2").getJSONObject(0)
+            assertEquals(layout.unit,pair.getInt("ams_id"))
+            assertEquals(layout.count-1,pair.getInt("slot_id"))
+            assertNotNull(plan.copy(plate=plate.copy(model="A1")).blocked(r))
+            assertNotNull(plan.blocked(r.copy(state="RUNNING")))
+        }
+    }
+
+    @Test fun aSeriesPrintAndFilamentMapping(){
+        for(kind in PrinterKind.entries){
+            val r=ready.copy(kind=kind).merge(json("gcode_state" to "IDLE","home_flag" to 7))
+            assertEquals(kind,r.kind)
+            val slot=r.slots.first()
+            val plan=PrintPlan(CardItem("/支架.gcode.3mf",false,1000),
+                Plate(2,listOf(Material(1,"PLA",slot.color)),1,"Bambu Lab "+kind.title),true,mapOf(1 to slot))
+            val job=JSONObject(plan.packet(r,"7")).getJSONObject("print")
+            assertEquals("project_file",job.getString("command"))
+            assertEquals("file:///sdcard/支架.gcode.3mf",job.getString("url"))
+            assertEquals("Metadata/plate_2.gcode",job.getString("param"))
+            assertEquals("[0]",job.getJSONArray("ams_mapping").toString())
+            assertTrue(job.getBoolean("use_ams"))
+            for(other in PrinterKind.entries){
+                val matched=other==kind
+                assertEquals(matched,plan.plate.matches(other))
+                assertEquals(matched,plan.plate.copy(model=other.modelId).matches(kind))
+                assertEquals(matched,runCatching{plan.packet(r.copy(kind=other),"7")}.isSuccess)
+            }
+            val raw=PrintPlan(CardItem("/cache/raw.gcode",false,1000),Plate(0),false,emptyMap())
+            assertEquals("/sdcard/cache/raw.gcode",JSONObject(raw.packet(r,"8")).getJSONObject("print").getString("param"))
+            assertNotNull(plan.blocked(r.copy(state="RUNNING")))
+        }
+    }
+
+    @Test fun aSeriesControls(){
+        assertEquals(-10,PrinterKind.P1S.zStep(true,10))
+        for(kind in listOf(PrinterKind.A1,PrinterKind.A1_MINI)){
+            val r=ready.copy(kind=kind).merge(json("chamber_temper" to 5,"home_flag" to 7))
+            assertNull(r.chamberTemp)
+            assertEquals("G28\n",encode(Manual.Home,r).getString("param"))
+            val up=Manual.Move('Z',kind.zStep(true,10))
+            assertEquals("喷头上升 1 mm",up.labelFor(kind))
+            assertTrue("G1 Z1 F480" in encode(up,r).getString("param"))
+            assertEquals(-10,kind.zStep(false,10))
+            assertNotNull(up.blocked(r.copy(homeBits=3)))
+            assertNotNull(up.blocked(r.copy(state="RUNNING")))
+            assertEquals("M104 S215\n",encode(Manual.Heat(false,215),r).getString("param"))
+            val max=if(kind==PrinterKind.A1)100 else 80
+            assertEquals("M140 S$max\n",encode(Manual.Heat(true,max),r).getString("param"))
+            assertEquals(kind==PrinterKind.A1,runCatching{encode(Manual.Heat(true,90),r)}.isSuccess)
+            assertEquals("M106 P1 S128\n",encode(Manual.Fan(1,50),r).getString("param"))
+            assertNotNull(Manual.Fan(2,100).blocked(r))
+            assertNotNull(Manual.Fan(3,100).blocked(r))
+            assertTrue("G1 E5" in encode(Manual.Feed(5,0),r).getString("param"))
+            assertNotNull(Manual.Feed(5,0).blocked(r.copy(nozzle=30.0)))
+            assertEquals(255,encode(r.change(255),r).getInt("target"))
+            val empty=r.copy(tray=255)
+            assertEquals(0,encode(empty.change(0),empty).getInt("slot_id"))
+        }
+    }
+
     @Test fun cardListing(){
         val listing="drwxr-xr-x 1 root root 0 Dec  1 12:30 cache\r\n-rw------- 1 bblp ftp 1536 Jan 31  2026 中文 A.gcode.3mf\r\n"+
             "-rwx------ 1 root root 55 Dec  2 15:33 ../bad.gcode\n-rw------- 1 bblp ftp 433 Feb 14 19:32 timelapse.avi"
@@ -586,7 +990,7 @@ class PanelTest {
             "XYZ".map{Manual.Move(it,10)}
         for(r in listOf(failed,cancelled)){
             assertEquals("FAILED",r.state)
-            assertNull(r.axisAndNozzleBlock)
+            assertNull(r.recoveryBlock)
             assertEquals("M104 S210\n",encode(Manual.Heat(false,210),r).getString("param"))
             for(action in recovery){
                 assertNull(action.blocked(r))
@@ -600,11 +1004,91 @@ class PanelTest {
             assertNotNull(Manual.Move('X',10,true).blocked(r.copy(homeBits=null)))
             assertNotNull(Manual.Move('X',10).blocked(r.copy(homeBits=0,homeFlag=0L)))
             assertNotNull(Link(r,true,at=1000).controlBlock(1200))
-            for(other in listOf(Manual.Feed(5,0),r.change(5),Manual.Heat(true,55),Manual.Fan(1,50)))
-                assertNotNull(other.blocked(r))
+            assertNull(r.manualBlock)
             assertNotNull(PrintPlan(CardItem("/a.gcode",false,90),Plate(0),false,emptyMap()).blocked(r))
         }
         assertNotNull(Manual.Home.blocked(cancelled.copy(state="IDLE")))
+    }
+    @Test fun stoppedDeviceControlsMatchIdle(){
+        for(kind in PrinterKind.entries){
+            val idle=ready.copy(kind=kind,state="IDLE")
+            val actions=listOf(Manual.Feed(5,0),Manual.Feed(-5,0),Manual.Heat(true,55),Manual.Heat(true,0))+
+                (1..kind.fanCount).flatMap{listOf(Manual.Fan(it,0),Manual.Fan(it,60))}
+            for(stopped in listOf(idle.copy(state="FAILED"),idle.copy(state="FAILED",error=0x0300400C),
+                idle.copy(state="CANCELED"),idle.copy(state="CANCELLED"))){
+                assertNull(stopped.manualBlock)
+                for(action in actions){
+                    assertNull(action.blocked(stopped))
+                    assertEquals(action.packet(idle,"42"),action.packet(stopped,"42"))
+                    for(bad in listOf(stopped.copy(error=1),stopped.copy(error=0x07008003),
+                        stopped.copy(amsState=260),stopped.copy(state="PREPARE"),stopped.copy(state=""))){
+                        assertNotNull(action.blocked(bad))
+                        assertTrue(runCatching{action.packet(bad,"42",confirmedUnloadFault=true)}.isFailure)
+                    }
+                }
+                for(length in listOf(-5,5)){
+                    val feed=Manual.Feed(length,0)
+                    assertNotNull(feed.blocked(stopped.copy(nozzle=28.0)))
+                    assertNotNull(feed.blocked(stopped.copy(nozzle=235.0)))
+                    assertNotNull(feed.blocked(stopped.copy(tray=2)))
+                    assertNotNull(feed.blocked(stopped.copy(state="PAUSE")))
+                }
+                assertNotNull(Manual.Heat(true,0).blocked(stopped.copy(state="RUNNING")))
+            }
+        }
+    }
+    @Test fun unloadAfterStoppedPrint(){
+        for(kind in PrinterKind.entries)for(error in listOf(0L,0x0300400CL)){
+            val r=ready.copy(kind=kind,state="RUNNING").merge(json("gcode_state" to "FAILED","print_error" to error))
+            val unload=r.change(255)
+            assertNull(unload.blocked(r))
+            assertEquals("确认退料",unload.confirmLabel)
+            assertEquals(unload.packet(ready,"7"),unload.packet(r,"7"))
+            val command=encode(unload,r)
+            assertEquals("ams_change_filament",command.getString("command"))
+            assertEquals(255,command.getInt("target"))
+            assertEquals(255,command.getInt("slot_id"))
+            assertEquals(0,command.getInt("ams_id"))
+            assertNull(r.change(5).blocked(r))
+            for(bad in listOf(r.copy(tray=5),r.copy(amsState=260),r.copy(amsState=null),
+                r.copy(error=0x07008003),r.copy(error=0x07008004),r.copy(error=1),
+                r.copy(slots=emptyList()),r.copy(state="PAUSE",error=0),r.copy(state="RUNNING",error=0),
+                r.copy(state="PREPARE",error=0))){
+                assertNotNull(unload.blocked(bad))
+                assertTrue(runCatching{unload.packet(bad,"7",confirmedUnloadFault=true)}.isFailure)
+            }
+            for(tray in listOf(null,254,255)){
+                val bad=r.copy(tray=tray)
+                assertNotNull(bad.change(255).blocked(bad))
+            }
+        }
+    }
+    @Test fun reloadAfterStoppedPrint(){
+        for(kind in PrinterKind.entries)for(error in listOf(0L,0x0300400CL)){
+            val next=Spool(2,"PETG","112233",48,230,260)
+            val stopped=ready.copy(kind=kind,state="FAILED",error=error,slots=listOf(ready.slots.first(),next))
+            val busy=stopped.merge(json("ams_status" to 260))
+            val unloaded=busy.merge(json("ams_status" to 0,"ams" to json("tray_now" to "255")))
+            assertEquals(255,unloaded.tray)
+            assertNull(unloaded.changeBlock)
+            assertNotNull(unloaded.change(255).blocked(unloaded))
+            val load=unloaded.change(2)
+            assertEquals("确认进料",load.confirmLabel)
+            assertEquals("ams_change_filament",encode(load,unloaded).getString("command"))
+            assertEquals(2,encode(load,unloaded).getInt("target"))
+            assertEquals(2,encode(load,unloaded).getInt("slot_id"))
+            assertEquals(245,encode(load,unloaded).getInt("tar_temp"))
+            assertEquals(2,encode(stopped.change(2),stopped).getInt("target"))
+            assertNotNull(stopped.change(0).blocked(stopped))
+            assertNotNull(stopped.change(2).blocked(unloaded))
+            assertNotNull(load.blocked(unloaded.copy(slots=listOf(next.copy(color="FFFFFF")))))
+            for(bad in listOf(busy,unloaded.copy(amsState=null),unloaded.copy(tray=null),unloaded.copy(tray=254),
+                unloaded.copy(error=0x07008003),unloaded.copy(error=0x07008004),unloaded.copy(error=1),
+                unloaded.copy(trayMask=1),unloaded.copy(slots=emptyList()),unloaded.copy(state="PAUSE",error=0),
+                unloaded.copy(state="RUNNING",error=0),unloaded.copy(state="PREPARE",error=0))){
+                assertTrue(runCatching{bad.change(2).packet(bad,"7",confirmedUnloadFault=true)}.isFailure)
+            }
+        }
     }
     @Test fun failedUnloadRequiresExplicitConfirmation(){
         val r=ready.merge(json("gcode_state" to "FAILED","print_error" to 0x07008003L))
@@ -788,6 +1272,49 @@ class PanelTest {
         assertFalse(timer.screenDue(31000,0,ScreenDelay.FIVE_MINUTES))
         assertTrue(timer.screenDue(301000,0,ScreenDelay.FIVE_MINUTES))
     }
+    private fun mask(score:(Int,Int)->Float):ByteBuffer {
+        val data=ByteBuffer.allocateDirect(128*128*4).order(ByteOrder.nativeOrder())
+        for(y in 0..127)for(x in 0..127)data.putFloat(score(x,y))
+        data.flip()
+        return data
+    }
+    @Test fun personAtEdgeAndCloseUp(){
+        val presence=PersonPresence()
+        for(edge in listOf(mask{x,_->if(x<12) .92f else 0f},mask{_,y->if(y>=100) .95f else 0f},mask{_,_->1f})){
+            assertEquals(true,presence.detect(edge,128,128,1000))
+            assertEquals(0,edge.position())
+        }
+        assertEquals(false,presence.detect(mask{_,_->0f},128,128,1650))
+    }
+    @Test fun personRejectsNoiseAndConfirmsSmallOrPartialSubjects(){
+        val presence=PersonPresence()
+        val speckles=mask{x,y->if(x%8<4 && y%8<4)1f else 0f}
+        val weak=mask{x,_->if(x<48).68f else .1f}
+        val small=mask{x,y->if(x<12 && y<12).95f else 0f}
+        assertEquals(false,presence.detect(speckles,128,128,0))
+        assertEquals(false,presence.detect(speckles,128,128,650))
+        assertEquals(false,presence.detect(small,128,128,1300))
+        assertEquals(true,presence.detect(small,128,128,1950))
+        assertEquals(false,presence.detect(weak,128,128,8000))
+        assertEquals(true,presence.detect(weak,128,128,8650))
+        assertEquals(false,presence.detect(speckles,128,128,9300))
+        assertEquals(false,presence.detect(weak,128,128,9950))
+    }
+    @Test fun invalidMaskIsUnknown(){
+        val presence=PersonPresence()
+        assertNull(presence.detect(mask{_,_->Float.NaN},128,128,0))
+        assertNull(presence.detect(ByteBuffer.allocate(4),128,128,0))
+        assertNull(presence.detect(ByteBuffer.allocate(0),0,0,0))
+    }
+    @Test fun legacyLightRemainsBound(){
+        val old="""{"devices":[{"key":"desk","name":"工作灯","route":"HA","id":"light.desk","rule":"FACE"}],"detect":true,"screen_delay":60}"""
+        val cfg=Config.decode(old)
+        assertEquals(Rule.PERSON,cfg.devices.single().rule)
+        assertEquals(ScreenDelay.ONE_MINUTE,cfg.screenDelay)
+        assertTrue(cfg.detect)
+        assertEquals("FACE",JSONObject(cfg.encode()).getJSONArray("devices").getJSONObject(0).getString("rule"))
+        assertEquals(cfg,Config.decode(cfg.encode()))
+    }
     @Test fun presence(){
         val p=PresenceTimer(0)
         assertNull(p.frame(1000,false))
@@ -795,7 +1322,7 @@ class PanelTest {
         assertEquals(true,p.frame(41499,false))
         assertEquals(false,p.frame(41500,false))
         assertEquals(true,p.frame(42000,true))
-        val light=fan.copy(rule=Rule.FACE)
+        val light=fan.copy(rule=Rule.PERSON)
         assertNull(Automation().decide(light,0,null,active))
         assertEquals(true,Automation().decide(light,0,true,null))
     }
@@ -818,7 +1345,7 @@ DevName.bambu.com: My P1S"""
         val p3c=data.replace(sn,"331001234567890ABC")+"\nDevModel.bambu.com: N11"
         val other=PrinterDiscovery.announcement("192.168.1.23",p3c)!!
         assertEquals("P3C",other.modelName)
-        assertFalse(other.compatible)
+        assertTrue(other.compatible)
         val p1s=PrinterDiscovery.announcement("192.168.1.23",data+"\nDevModel.bambu.com: C12")!!
         assertTrue(p1s.compatible)
         assertEquals(sn,p1s.sn)

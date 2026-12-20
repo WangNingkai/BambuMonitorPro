@@ -10,7 +10,8 @@ internal fun coilRadius(percent:Int):Float {
     return kotlin.math.sqrt(core*core+(1f-core*core)*percent.coerceIn(0,100)/100f)
 }
 
-internal fun Report.hasReel(n:Int)=n in 0..15 && (trayMask?.let{it and (1 shl n)!=0} ?: present(n))
+internal fun Report.hasReel(n:Int)=if(n in 0..15)trayMask?.let{it and (1 shl n)!=0} ?: present(n)
+    else slotUnit(n)!=null && slots.any{it.number==n && (it.type.isNotBlank() || it.rfid || (it.grams?:0)>0 || it.remain>0)}
 
 data class Stock(val total:Int,val left:Double,val estimated:Boolean=false) {
     init{require(total in 1..10000 && left in 0.0..total.toDouble())}
@@ -22,13 +23,14 @@ internal val Spool.deviceGrams get()=grams?.toDouble() ?: capacity?.let{if(remai
 internal val Spool.remainingGrams get()=local?.left ?: deviceGrams
 internal val Spool.remainingPercent get()=local?.percent ?: if(grams!=null && capacity!=null)
     (grams*100.0/capacity).roundToInt().coerceIn(0,100) else remain.takeIf{it in 0..100}
-internal fun Report.canWriteWeight(s:Spool)=editWeight && (!s.rfid || editRfid) && present(s.number)
+internal fun Report.canWriteWeight(s:Spool)=editWeight && (!s.rfid || editRfid) &&
+    s.type.isNotBlank() && hasReel(s.number) && slotUnit(s.number)!=null
 internal fun weightPacket(r:Report,s:Spool,total:Int,left:Int,sequence:String):String {
     val live=r.slots.single{it.number==s.number}
-    require(r.canWriteWeight(live) && live.stockKey==s.stockKey && r.manualBlock==null)
+    require(r.canWriteWeight(live) && live.stockKey==s.stockKey && r.idleBlock==null)
     require(total in 1..10000 && left in 1..total && (!live.rfid || (total==live.capacity && left<=1000)))
     return json("print" to json("command" to "set_filament_weight","sequence_id" to sequence,
-        "ams_id" to s.number/4,"slot_id" to s.number%4,"total" to total,"remain" to left,"src_id" to 1)).toString()
+        "ams_id" to requireNotNull(slotUnit(s.number)),"slot_id" to slotIndex(s.number),"total" to total,"remain" to left,"src_id" to 1)).toString()
 }
 
 // The stock and its consumption watermark are one persisted snapshot per printer.
@@ -45,6 +47,9 @@ internal class FilamentBook(raw:String?=null,private val save:(String)->Unit={})
     private var observedSlot:Int?=null
     private var mapping=listOf<Int>()
     private var plate:Int?=null
+    // Retain only a plan acknowledged by a matching print in this session.
+    @Volatile internal var confirmedPlan:PrintPlan?=null
+        private set
     private var localPlan:Pair<PrintPlan,List<Portion>>?=null
     private var sent=0L
     private var previous=""
@@ -67,7 +72,7 @@ internal class FilamentBook(raw:String?=null,private val save:(String)->Unit={})
             job=o.optString("job")
             task=o.optString("task")
             plate=o.optInt("plate",-1).takeIf{it>=0}
-            observedSlot=o.optInt("slot",-1).takeIf{it in 0..15}
+            observedSlot=o.optInt("slot",-1).takeIf{slotUnit(it)!=null}
             mapping=o.optJSONArray("map")?.let{a->List(a.length()){a.optInt(it,-1)}}.orEmpty()
             portions=o.optJSONArray("bill").objects().map{item->
                 Portion.read(item).also{charged[it.id]=item.optInt("paid")}
@@ -75,6 +80,7 @@ internal class FilamentBook(raw:String?=null,private val save:(String)->Unit={})
         }.onFailure{stocks.clear();reset()}
     }
     private fun reset(){
+        confirmedPlan=null
         job="";task="";high=0;portions=emptyList();observedSlot=null;mapping=emptyList();plate=null;start=null
         charged.clear();calibrated.clear();token++;dirty=true;ended=false
     }
@@ -103,7 +109,7 @@ internal class FilamentBook(raw:String?=null,private val save:(String)->Unit={})
             !r.printing || spools.none{it.local!=null} -> ""
             portions.isEmpty() -> "等待切片用量 · 尚未扣料"
             portions.any{slotFor(it)==null} -> "料槽映射不完整 · 未知料槽不扣料"
-            portions.all{(slotFor(it)?:-1) !in 0..15} -> "当前任务未使用 AMS"
+            portions.all{slotFor(it)?.let(::slotUnit)==null} -> "当前任务未使用 AMS"
             else -> "本机按打印进度估算余量"
         }
         return r.copy(slots=spools,usageNote=note)
@@ -179,6 +185,7 @@ internal class FilamentBook(raw:String?=null,private val save:(String)->Unit={})
                     mapping=List(plan.plate.slots){i->plan.mapping[i+1]?.number?.takeIf{plan.ams}?:-1}
                     if(!plan.ams && mapping.isEmpty())mapping=listOf(-1)
                 }
+                confirmedPlan=plan
                 portions=pending.second
                 localPlan=null
                 dirty=true

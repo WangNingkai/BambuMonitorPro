@@ -19,7 +19,7 @@ import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.*
 import kotlin.math.roundToInt
 
-@Composable internal fun SpoolGauge(spool:Spool?,color:Color,tall:Boolean,mod:Modifier){
+@Composable internal fun SpoolGauge(spool:Spool?,color:Color,tall:Boolean,mod:Modifier,compact:Boolean=false){
     val percent=spool?.remainingPercent
     Box(mod,contentAlignment=Alignment.Center){
         Canvas(Modifier.fillMaxSize()){
@@ -68,23 +68,23 @@ import kotlin.math.roundToInt
                 repeat(24){drawArc(hue,it*15f-90,8f,false,start,d,style=Stroke(ring))}
             }
         }
-        Txt(percent?.let{"$it%"}?:"—",if(tall)26 else 18,if(percent!=null && percent<=10)Amber else White,true)
+        Txt(percent?.let{"$it%"}?:"—",if(compact)15 else if(tall)26 else 18,if(percent!=null && percent<=10)Amber else White,true)
     }
 }
 
-@Composable internal fun StockButton(s:Spool?,tall:Boolean,online:Boolean,open:()->Unit){
+@Composable internal fun StockButton(s:Spool?,tall:Boolean,online:Boolean,compact:Boolean=false,short:Boolean=false,open:()->Unit){
     val g=s?.remainingGrams
     val estimate=s?.local?.estimated ?: (s?.grams==null)
     val label=when {
-        s==null -> "空槽"
+        s==null -> "—"
         g==null -> "设置克数"
         else -> (if(estimate)"≈" else "")+"${g.roundToInt()} g"
     }
-    Box(Modifier.fillMaxWidth().height(if(tall)54.dp else 44.dp).clip(RoundedCornerShape(12.dp))
+    Box(Modifier.fillMaxWidth().height(if(tall)54.dp else if(short)38.dp else 44.dp).clip(RoundedCornerShape(12.dp))
         .background(BG.copy(.67f)).clickable(enabled=s!=null && online,role=Role.Button,onClick=open)
         .semantics{if(s!=null)contentDescription="编辑${slotName(s.number)}余量"},
         contentAlignment=Alignment.Center){
-        Txt(label,if(tall)23 else 18,if(s==null)Muted else if(s.local!=null)Mint else Blue,true)
+        Txt(label,if(compact)15 else if(tall)23 else 18,if(s==null)Muted else if(s.local!=null)Mint else Blue,true)
     }
 }
 

@@ -79,7 +79,7 @@ class MainActivity:ComponentActivity(){
 val sample=Report("RUNNING","螺旋花瓶 · Spiral Vase",68,48,314,460,219.8,220,55.2,55,true,2,
     listOf(Spool(0,"PLA","61E4B0",68),Spool(1,"PETG","EEB164",45),Spool(2,"ABS","E5ECF5",81),Spool(3,"PLA","47CDF7",36,transparent=true)).map{it.copy(capacity=1000)},0,wifi="-48 dBm",homeBits=7,amsState=0,fans=listOf(80,60,30),
     amsHumidity=mapOf(0 to AmsHumidity(percent=32,level=2)),editWeight=true,
-    amsTemps=mapOf(0 to 26.0),chamberTemp=38.0)
+    amsTemps=mapOf(0 to 26.0),chamberTemp=38.0,kind=PrinterKind.P1S)
 
 internal const val FILE_BROWSER=6
 internal const val FULL_PRINTER=7
@@ -123,7 +123,7 @@ internal const val FULL_PRINTER=7
             }
             app.notice("演示 · ${action.label}")
         }else app.scope.launch{
-            try{app.bambu.operate(action,report);if(action !is Manual.Fan)app.notice("已发送 · ${action.label}")}
+            try{app.bambu.operate(action,report);if(action !is Manual.Fan)app.notice("已发送 · ${action.labelFor(report.kind)}")}
             catch(e:Exception){app.notice(if(e is DeviceError)e.detail else "发送异常，请核对设备状态，勿重复操作")}
         }
     }
@@ -167,14 +167,17 @@ internal const val FULL_PRINTER=7
             SideRail(if(tab==FILE_BROWSER)0 else tab,update.unread,go)
             Column(Modifier.weight(1f)){
                 val header:@Composable (@Composable ()->Unit)->Unit={leading->
-                    StatusLine(tab,report,lamp,online,demo,update.latest!=null,update.unread,
+                    StatusLine(tab,if(demo || !cfg.printer.ready)"P1S" else (report.rack ?: cfg.printer.rack)?.model ?: cfg.printer.kind?.title ?: "拓竹",report,lamp,online,demo,update.latest!=null,update.unread,
                         if(cfg.detect) sensor else "",go,send,{fans=true},{adding=true},leading){demo=false;tab=0}
                 }
                 if(tab!=FILE_BROWSER)header {}
                 key(tab,demo) {
                     when(tab){
                         0-> Dashboard(app,report,lamp,online,link.message,demo,mockSwitches,page,selectPage,send,go,
-                            {go(2);adding=!demo && cfg.devices.isEmpty()}){mock=sample;demo=true}
+                            {go(2);adding=!demo && cfg.devices.isEmpty()},{plan->
+                                sent=null
+                                if(demo)mock=sample.copy(name=plan.item.name,progress=0,layer=1,plateIndex=plan.plate.number)
+                            }){mock=sample;demo=true}
                         2-> if(demo) Column(Modifier.padding(12.dp)){
                             DeviceStrip(app,true,mockSwitches,110.dp){}
                         } else DevicesPage(app,adding){adding=it}

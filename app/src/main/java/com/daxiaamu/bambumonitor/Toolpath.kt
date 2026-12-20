@@ -24,18 +24,8 @@ internal class Toolpath(private val usage:UsageScan?=null) {
     private var nextLayer=false
     private var from=0
     private var firstLayer=false
-    private var budget=0L
-    private var grid:ByteArray?=null
-    private var x0=Double.POSITIVE_INFINITY
-    private var y0=x0
-    private var z0=x0
-    private var x1=-x0
-    private var y1=-x0
-    private var z1=-x0
-    private var scale=1.0
-    private var nx=0
-    private var ny=0
-    private var nz=0
+    private var segments=0
+    private var paths:Extrusions?=null
     private var width=0.42
     private var height=0.2
     private val line=CharArray(2048)
@@ -43,38 +33,15 @@ internal class Toolpath(private val usage:UsageScan?=null) {
     private var size=0
 
     private fun move(ax:Double,ay:Double,bx:Double,by:Double){
-        if(skip || flush || lineNo<from || ax !in -2.0..258.0 || ay !in -2.0..258.0 ||
+        if(skip || flush || lineNo<from || abs(ax-bx)+abs(ay-by)<.0001 || ax !in -2.0..258.0 || ay !in -2.0..258.0 ||
             bx !in -2.0..258.0 || by !in -2.0..258.0 || z !in 0.0..260.0)return
-        val data=grid
-        if(data==null){
-            x0=min(x0,min(ax,bx));x1=max(x1,max(ax,bx))
-            y0=min(y0,min(ay,by));y1=max(y1,max(ay,by))
-            z0=min(z0,z);z1=max(z1,z)
+        val path=paths
+        if(path!=null){
+            val top=path.add(ax,ay,bx,by,z,width,height,tool)
+            if(nextLayer && levels.size<10000){levels+=top;nextLayer=false}
             return
         }
-        val dx=(bx-ax)*scale
-        val dy=(by-ay)*scale
-        val steps=max(1,ceil(max(abs(dx),abs(dy))).toInt())
-        val left=(ax-x0)*scale+0.5
-        val back=(ay-y0)*scale+0.5
-        val top=((z-z0)*scale+0.5).toInt().coerceIn(0,nz-1)
-        if(nextLayer && levels.size<10000){levels+=top;nextLayer=false}
-        val base=max(0,top-max(1,(height*scale).roundToInt())+1)
-        val rad=(width*scale*0.5).toInt().coerceIn(0,3)
-        val ink=(tool+1).toByte()
-        // A sub-grid extrusion sampled at voxel centres can alternate between
-        // diagonally touching cells. Cover the two cells straddling each axis
-        // so thin perimeter loops form continuous walls in the preview.
-        val span=max(2,2*rad+1)
-        val offset=(span-1)*.5
-        budget+=(steps+1)*(top-base+1)*span*span
-        if(budget>100_000_000)throw DeviceError("模型过于复杂")
-        for(i in 0..steps){
-            val u=floor(left+dx*i/steps-offset).toInt()
-            val v=floor(back+dy*i/steps-offset).toInt()
-            for(k in base..top)for(j in max(0,v)..min(ny-1,v+span-1))
-                for(l in max(0,u)..min(nx-1,u+span-1))data[(k*ny+j)*nx+l]=ink
-        }
+        segments++
     }
 
     private fun number():Double {
@@ -109,10 +76,10 @@ internal class Toolpath(private val usage:UsageScan?=null) {
             s=="flush_end" || s=="wipe_end" ->flush=false
             s=="change_layer" || s=="layer_change" || s.startsWith("layer num/total_layer_count:") ||
                 s.startsWith("layer:") -> {
-                if(!firstLayer && grid==null){
+                if(!firstLayer && paths==null){
                     // Discard nozzle priming lines before the slicer's first layer marker.
                     from=lineNo
-                    x0=Double.POSITIVE_INFINITY;y0=x0;z0=x0;x1=-x0;y1=-x0;z1=-x0
+                    segments=0
                 }
                 nextLayer=true
                 firstLayer=true
@@ -178,7 +145,10 @@ internal class Toolpath(private val usage:UsageScan?=null) {
                 var angle=atan2(b-cy,a-cx)-start
                 if(cmd==2.0 && angle>=0)angle-=2*PI
                 if(cmd==3.0 && angle<=0)angle+=2*PI
-                val count=ceil(abs(angle)*sqrt(radius/0.3)).toInt().coerceIn(2,384)
+                // Adjacent small concentric arcs need the same angular grid.
+                // Different chords can leave pinholes between touching rings.
+                val perTurn=max(96.0,2*PI*sqrt(radius/0.10))
+                val count=ceil(abs(angle)/(2*PI)*perTurn).toInt().coerceIn(2,384)
                 var px=x;var py=y
                 for(step in 1..count){
                     val theta=start+angle*step/count
@@ -212,23 +182,18 @@ internal class Toolpath(private val usage:UsageScan?=null) {
         }
         if(size in 1 until line.size){lineNo++;parse()}
     }
-    fun build(job:Job?=null,open:()->InputStream):Cloud?{
+    fun build(job:Job?=null,open:()->InputStream):PrintModel?{
         open().use{scan(it,job)}
-        if(!x0.isFinite())return null
-        scale=min(12.0,211.0/max(1.0,maxOf(x1-x0,y1-y0,z1-z0)))
-        nx=((x1-x0)*scale).roundToInt()+1
-        ny=((y1-y0)*scale).roundToInt()+1
-        nz=((z1-z0)*scale).roundToInt()+1
-        val data=ByteArray(nx*ny*nz)
-        grid=data
+        val path=Extrusions.allocate(segments)?:return null
+        paths=path
         nextLayer=false
-        open().use{scan(it,job)}
-        grid=null
-        return Cloud.surface(nx,ny,nz,data,job,levels.toIntArray())
+        try{open().use{scan(it,job)}}finally{paths=null}
+        if(path.levels<=0)return null
+        return PrintModel(path,IntArray(levels.size){path.relativeZ(levels[it])})
     }
 }
 
-internal suspend fun readModel(file:File,plate:Plate):Cloud?=withContext(Dispatchers.Default){
+internal suspend fun readModel(file:File,plate:Plate):PrintModel?=withContext(Dispatchers.Default){
     val job=coroutineContext[Job]
     if(plate.number==0){
         if(file.length()>PREVIEW_BYTES)return@withContext null

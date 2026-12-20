@@ -163,16 +163,16 @@ import androidx.compose.ui.unit.*
     }) {
     Tile(Modifier.fillMaxWidth()){
         var showPresenceHelp by remember { mutableStateOf(false) }
-        SwitchRow("前摄人在检测",cfg.detect,onHelp={showPresenceHelp=true}){on->
+        SwitchRow("前摄人体检测",cfg.detect,onHelp={showPresenceHelp=true}){on->
             if(on && activity.checkSelfPermission(Manifest.permission.CAMERA)!=PackageManager.PERMISSION_GRANTED)
                 permission.launch(Manifest.permission.CAMERA)
             else app.save(cfg.copy(detect=on))
         }
         ScreenDelayPicker(cfg.screenDelay){ app.save(app.config.value.copy(screenDelay=it)) }
-        if(showPresenceHelp)Sheet("前摄人在检测说明",{showPresenceHelp=false}){
-            Txt("每次检测到人脸或触碰屏幕，都会重新开始息屏计时。",18,White,lines=4)
+        if(showPresenceHelp)Sheet("前摄人体检测说明",{showPresenceHelp=false}){
+            Txt("前摄根据人体轮廓判断是否有人，无需露出完整面部。检测到人或触屏后重新计时。",18,White,lines=4)
             Txt("默认息屏时，屏幕全黑并降至最低亮度。靠近镜头或轻触屏幕即可唤醒。",18,White,lines=4)
-            Txt("在后台和息屏时，前摄仍会检测人脸并执行联动。画面只在本机分析，不保存、不上传。关闭检测即可停用前摄。",17,Muted,lines=6)
+            Txt("在后台和息屏时，前摄仍会检测人体并执行联动。画面只在本机分析，不保存、不上传。关闭检测即可停用前摄。",17,Muted,lines=6)
         }
         if(cfg.detect || app.authorized){
             Txt(sensor,14,Mint)

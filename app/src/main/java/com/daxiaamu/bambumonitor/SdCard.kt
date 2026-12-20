@@ -7,7 +7,7 @@ import javax.net.ssl.*
 import kotlin.coroutines.coroutineContext
 import kotlinx.coroutines.*
 
-internal data class CardItem(val path:String,val folder:Boolean,val size:Long,val stamp:String=""){
+internal data class CardItem(val path:String,val folder:Boolean,val size:Long,val stamp:String="",val internalStorage:Boolean=false){
     val name=path.substringAfterLast('/')
     val raw get()=name.endsWith(".gcode",true)
     val printable get()=!folder && (raw || name.endsWith(".3mf",true))
@@ -112,9 +112,17 @@ internal class CardInput(private val source:InputStream,private val limit:Long):
         source.read(bytes,offset,length).also(::track)
 }
 
-// Implicit FTPS. Only LIST and RETR are supported, and the passive socket always
-// connects back to the paired printer. Reuse the control channel TLS session cache.
-internal class SdCard(private val printer:Printer,private val factory:SSLSocketFactory){
+// Android Conscrypt indexes sessions by the underlying socket's getPort(),
+// even when createSocket(..., host, 990, ...) specifies the logical peer.
+// Both channels belong to one pinned FTPS endpoint. The TCP connection
+// still goes to the PASV port on the paired IP, never the server-supplied IP.
+internal open class FtpsSocket:Socket(){
+    override fun getPort():Int=if(isConnected)990 else super.getPort()
+}
+
+// Implicit FTPS. Only LIST and RETR are supported.
+internal class SdCard(private val printer:Printer,private val factory:SSLSocketFactory,
+    private val newSocket:()->Socket={FtpsSocket()}){
     private fun Socket.tcp(port:Int)=apply{
         try{soTimeout=15000;connect(InetSocketAddress(printer.ip,port),6500)}
         catch(e:Exception){close();throw e}
@@ -122,13 +130,15 @@ internal class SdCard(private val printer:Printer,private val factory:SSLSocketF
     private fun secure(s:Socket)=(factory.createSocket(s,printer.ip,990,true) as SSLSocket).apply{
         soTimeout=15000
         if("TLSv1.2" in supportedProtocols)enabledProtocols=arrayOf("TLSv1.2")
+        if(android.os.Build.VERSION.SDK_INT>=29 && android.net.ssl.SSLSockets.isSupportedSocket(this))
+            android.net.ssl.SSLSockets.setUseSessionTickets(this,true)
     }
     private suspend fun transfer(path:String,dir:Boolean,limit:Long,consume:suspend(CardInput)->Unit)=coroutineScope{
         require(printer.ready && Listing.safe(path))
         // When a row is opened mid-LIST, close both underlying sockets promptly
         // instead of waiting for a blocking handshake or read timeout.
-        val base=Socket()
-        val raw=Socket()
+        val base=newSocket()
+        val raw=newSocket()
         try{
             async { exchange(base,raw,path,dir,limit,consume) }.await()
         }finally{
@@ -152,6 +162,7 @@ internal class SdCard(private val printer:Printer,private val factory:SSLSocketF
                         if(count>50)throw IOException()
                     }
                     if(code !in codes)throw DeviceError(when(code){
+                        522->"打印机未接受加密数据连接（FTPS 522）"
                         530->"存储卡认证失败，请检查访问码及局域网权限"
                         550->"无法读取目录或文件，请刷新并确认已插卡"
                         else->"$stage 失败（FTPS $code）"

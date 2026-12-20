@@ -34,6 +34,26 @@ class UpdateTest {
             assertThrows(Exception::class.java){parseRelease(org.json.JSONObject(raw).put(key,value).toString(),"stable")}
         }
     }
+    @Test fun preserveManifestBytesAcrossRestarts(){
+        val raw=exampleUpdate()+"\n"
+        assertEquals(raw,decodeManifest(raw+"    "))
+        assertEquals(raw,decodeManifest(raw))
+        for(text in listOf(raw,raw+"    ",raw.trimEnd(),raw+"\n")){
+            val stored=encodeManifest(text)
+            assertFalse(stored.endsWith("\n"))
+            assertEquals(text,decodeManifest(stored))
+        }
+    }
+    @Test fun stableMirrorFallback(){
+        val pointer=Pointer(42,"a".repeat(64))
+        val mirror="cdn.statically.io"
+        for(path in listOf("updates/stable.json",pointer.path)){
+            assertEquals("https://cdn.statically.io/gh/daxiaamu/BambuMonitorPro@main/$path",
+                updateSource(mirror,path))
+        }
+        assertFalse(updateHttp.followSslRedirects)
+        assertEquals(pointer,choosePointer(mapOf("cdn.jsdelivr.net" to pointer,mirror to pointer),null))
+    }
     @Test fun pointerQuorum(){
         val a=Pointer(42,"a".repeat(64))
         val b=a.copy(sha="b".repeat(64))

@@ -170,7 +170,7 @@ class Bambu(private val context:Context,private val scope:CoroutineScope) {
                 val client=MqttClient("ssl://${c.ip}:8883","Panel"+UUID.randomUUID().toString().take(12),MemoryPersistence())
                 client.timeToWait=10000
                 var last=0L
-                var report=Report()
+                var report=Report(kind=c.kind,rack=c.rack,connectionId=g)
                 val key=fingerprint(c.serial.uppercase())
                 val tracker=PrintTracker(records.getString(key,null),System.currentTimeMillis()){ value->
                     if(g==generation)records.edit().putString(key,value).apply()
@@ -216,7 +216,7 @@ class Bambu(private val context:Context,private val scope:CoroutineScope) {
                         if(entry?.isClosed==true) break
                         entry?.getOrNull()?.let { (delta,receivedAt)->
                             val fanUpdate=delta.fanReadings()
-                            val next=report.merge(delta,fanUpdate,p1s=c.serial.startsWith("01P",true))
+                            val next=report.merge(delta,fanUpdate,p1s=c.kind==PrinterKind.P1S)
                             val at=System.currentTimeMillis()-(now()-receivedAt)
                             val timing=tracker.update(next,delta,at,last!=0L && receivedAt-last in 0L..12_000L)
                             report=next.copy(timing=timing)
@@ -356,7 +356,9 @@ class Bambu(private val context:Context,private val scope:CoroutineScope) {
                 if(session!==current || !session.isConnected || time-requested>1500 ||
                     !(context as PanelApp).foreground.value || context.black.value)
                     throw DeviceError("连接状态变化，请重新操作")
-                if(!device.serial.startsWith("01P",true))throw DeviceError("仅支持 P1S 手动控制")
+                if(!device.ready || printer!=device || confirmed.connectionId!=generation ||
+                    link.report.connectionId!=generation || confirmed.rack!=link.report.rack ||
+                    confirmed.kind!=link.report.kind)throw DeviceError("打印机已变化，请重新确认")
                 if(time<manualUntil.value)throw DeviceError("请等待上一次操作完成")
                 (link.staleBlock(time) ?: action.blocked(link.report))?.let{throw DeviceError(it)}
                 if(confirmed.state!=link.report.state || confirmed.error!=link.report.error)
@@ -451,27 +453,33 @@ class Bambu(private val context:Context,private val scope:CoroutineScope) {
             }
         }finally{sending.set(false)}
     }
+    internal suspend fun <T> withHistory(expected:Printer,block:suspend InternalModels.()->T):T{
+        if(printer!=expected || !status.value.online)throw DeviceError("打印机已切换或离线")
+        expected.requireCard(current?.isConnected==true)
+        return InternalModels.use(expected,tls(expected,6000),block)
+    }
     internal fun card():SdCard{
         val p=printer
-        if(current?.isConnected!=true || !status.value.online || !p.serial.startsWith("01P",true))
-            throw DeviceError("请先连接 P1S")
+        p.requireCard(current?.isConnected==true && status.value.online)
         return SdCard(p,tls(p,990))
     }
-    internal suspend fun startPrint(plan:PrintPlan,expected:Printer,usage:List<Portion>)=withContext(Dispatchers.IO){
+    internal suspend fun startPrint(plan:PrintPlan,expected:Printer,usage:List<Portion>,original:ReprintKey?=null)=withContext(Dispatchers.IO){
         val session=current ?: throw DeviceError("请先连接打印机")
+        if(!expected.canStartFile)throw DeviceError("请先连接打印机")
         if(expected!=printer || !sending.compareAndSet(false,true))throw DeviceError("连接或操作状态变化，请重试")
         try{
             val time=now()
-            val live=card().list(plan.item.parent).singleOrNull{it.path==plan.item.path}
+            val rows=if(plan.item.internalStorage)withHistory(expected){list()} else card().list(plan.item.parent)
+            val live=rows.singleOrNull{it.path==plan.item.path}
             if(live!=plan.item)throw DeviceError("文件已变化，请刷新后重新选择")
             ensureActive()
             val t=now()
             val link=status.value
-            if(session!==current || !session.isConnected || printer!=expected || t-time>15000 ||
+            if(session!==current || !session.isConnected || printer!=expected || link.report.kind!=expected.kind || t-time>15000 ||
                 !(context as PanelApp).foreground.value || context.black.value)throw DeviceError("确认已失效，请重新检查任务")
             if(t<manualUntil.value)throw DeviceError("请等待上一次操作完成")
-            (link.controlBlock(t) ?: plan.blocked(link.report))?.let{throw DeviceError(it)}
-            val payload=plan.packet(link.report,Commands.next())
+            (link.staleBlock(t) ?: plan.blocked(link.report,original))?.let{throw DeviceError(it)}
+            val payload=plan.packet(link.report,Commands.next(),original)
             manualUntil.value=t+30000L
             session.publish("device/${expected.serial}/request",payload.toByteArray(),0,false)
             stock?.let{book->synchronized(book){if(printer==expected && session===current)book.planned(plan,usage,t)}}

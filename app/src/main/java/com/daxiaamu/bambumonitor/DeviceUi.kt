@@ -24,16 +24,18 @@ import kotlinx.coroutines.*
 
 internal fun icon(d:Device)=when {
     d.rule==Rule.AMS || "fan" in d.model || "扇" in d.name -> Icons.Rounded.Air
-    d.rule==Rule.FACE || "light" in d.model || "灯" in d.name -> Icons.Rounded.Lightbulb
+    d.rule==Rule.PERSON || "light" in d.model || "灯" in d.name -> Icons.Rounded.Lightbulb
     else -> Icons.Rounded.PowerSettingsNew
 }
-@Composable fun Sheet(title:String,close:()->Unit,content:@Composable ColumnScope.()->Unit){
+@Composable fun Sheet(title:String,close:()->Unit,maxWidth:Dp=520.dp,header:@Composable ()->Unit={},
+                      content:@Composable ColumnScope.()->Unit){
     Dialog(onDismissRequest=close,properties=DialogProperties(usePlatformDefaultWidth=false)){
-        Column(Modifier.imePadding().padding(14.dp).widthIn(max=520.dp).fillMaxWidth().clip(RoundedCornerShape(22.dp))
+        Column(Modifier.imePadding().padding(14.dp).widthIn(max=maxWidth).fillMaxWidth().clip(RoundedCornerShape(22.dp))
             .background(SurfaceColor).padding(18.dp).verticalScroll(rememberScrollState()),
             verticalArrangement=Arrangement.spacedBy(11.dp)){
             Row(verticalAlignment=Alignment.CenterVertically){
                 Txt(title,19,White,true,Modifier.weight(1f))
+                header()
                 IconButton(onClick=close){Glyph(Icons.Rounded.Close,Muted,22,"关闭")}
             }
             content()
@@ -55,8 +57,84 @@ internal fun icon(d:Device)=when {
     }
 }
 
+@Composable private fun ClimateValues(value:Climate?,stale:Boolean=false){
+    Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically,
+        horizontalArrangement=Arrangement.spacedBy(6.dp)){
+        Glyph(Icons.Rounded.Thermostat,if(stale)Muted else Amber,24,"温度")
+        Txt((value?.tempText ?: "—")+"°C",23,if(stale)Muted else White,true,Modifier.weight(1.15f).basicMarquee())
+        Glyph(Icons.Rounded.WaterDrop,if(stale)Muted else Blue,22,"湿度")
+        Txt((value?.rhText ?: "—")+"%",23,if(stale)Muted else White,true,Modifier.weight(1f).basicMarquee())
+    }
+}
+
+@Composable private fun MeterTile(d:Device,state:Reading,edit:()->Unit,refresh:()->Unit){
+    Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(18.dp)).background(SurfaceColor)
+        .padding(horizontal=14.dp,vertical=10.dp),verticalArrangement=Arrangement.spacedBy(4.dp)){
+        Row(verticalAlignment=Alignment.CenterVertically){
+            DeviceLine(d.name,21,White,true,Modifier.weight(1f))
+            IconButton(onClick=refresh,enabled=!state.busy){
+                Glyph(Icons.Rounded.Refresh,if(state.busy)Muted else Mint,24,"刷新温湿度")
+            }
+            IconButton(onClick=edit){Glyph(Icons.Rounded.Tune,Muted,24,"配置温湿度计")}
+        }
+        val c=state.climate
+        ClimateValues(c,state.unconfirmed)
+        when{
+            state.unconfirmed -> DeviceLine((if(c!=null)"上次"+c.timeLabel+" · " else "")+state.note,15,Amber)
+            c!=null -> DeviceLine(c.timeLabel+if(c.issue.isBlank())"" else " · "+c.issue,15,if(c.issue.isBlank())Muted else Amber)
+            else -> DeviceLine("正在读取温湿度…",15)
+        }
+    }
+}
+
+@Composable private fun MeterEditor(app:PanelApp,d:Device,close:()->Unit){
+    val cfg by app.config.collectAsState()
+    val existing=cfg.devices.any{it.key==d.key}
+    val duplicate=cfg.devices.any{it.key!=d.key && it.identity==d.identity}
+    var name by remember(d.key){mutableStateOf(d.name)}
+    var reading by remember(d.key){mutableStateOf<Climate?>(null)}
+    var run by remember(d.key){mutableIntStateOf(0)}
+    var busy by remember(d.key){mutableStateOf(true)}
+    LaunchedEffect(run,cfg.mi){
+        busy=true
+        reading=try{withContext(Dispatchers.IO){Xiaomi(cfg.mi).climates(listOf(d))[d.key]}}
+        catch(e:CancellationException){throw e}
+        catch(e:Exception){Climate(issue=e.explain())}
+        busy=false
+    }
+    Sheet("温湿度计",close){
+        Field("设备名称",name){name=it}
+        ClimateValues(reading)
+        val c=reading
+        val note=when{
+            busy -> "正在读取温湿度…"
+            duplicate -> "该温湿度计已添加"
+            c==null -> "暂无上报"
+            c.issue.isNotBlank() -> c.issue
+            else -> c.timeLabel+" · "+d.model
+        }
+        Txt(note,16,if(duplicate || !busy && c?.issue?.isNotBlank()==true)Amber else Muted,lines=2)
+        Row(horizontalArrangement=Arrangement.spacedBy(10.dp)){
+            Action("刷新",Icons.Rounded.Refresh,Modifier.weight(.7f),enabled=!busy){run++}
+            Action(if(existing)"保存" else "添加到工作台",Icons.Rounded.Check,Modifier.weight(1f),
+                enabled=name.isNotBlank() && !duplicate && d.meter!=null && cfg.mi.isNotBlank(),filled=true){
+                val clean=d.copy(name=name.trim(),rule=Rule.MANUAL,materials="",delayMin=0)
+                val updated=if(existing)cfg.devices.map{if(it.key==d.key)clean else it} else cfg.devices+clean
+                if(app.save(cfg.copy(devices=updated)))close()
+            }
+        }
+        if(existing)TextButton(onClick={if(app.save(cfg.copy(devices=cfg.devices.filter{it.key!=d.key})))close()}){
+            Txt("从工作台移除",15,Red)
+        }
+    }
+}
+
 @Composable private fun DeviceTile(d:Device,state:Reading,detect:Boolean,link:Link,
                                    edit:()->Unit,sync:(Boolean?)->Unit){
+    if(d.isMeter){
+        MeterTile(d,state,edit){sync(null)}
+        return
+    }
     val on=state.displayed
     val active=on==true && !state.unconfirmed
     val accent=if(active)Mint else Muted
@@ -77,7 +155,7 @@ internal fun icon(d:Device)=when {
             IconButton(onClick=edit){Glyph(Icons.Rounded.Tune,Muted,24,"配置联动")}
         }
         if(state.note.isNotBlank())DeviceLine(state.note,color=Amber)
-        if(d.rule==Rule.FACE && !detect)DeviceLine("前摄未启用，请在面板设置中打开人在检测。")
+        if(d.rule==Rule.PERSON && !detect)DeviceLine("前摄未启用，请在面板设置中打开人体检测。")
         if(d.rule==Rule.AMS){
             DeviceLine("开启耗材  ${d.types.joinToString("、")}   ·   结束延时 ${d.delayMin} 分钟")
             if(!link.online || link.report.printing && link.report.current==null)
@@ -129,7 +207,7 @@ internal fun icon(d:Device)=when {
             }){Txt("断开",14,Red)}},dismissButton={TextButton(onClick={remove=null}){Txt("取消")}})
     }
     route?.let { rt->Picker(app,rt,{route=null}){route=null;setAdding(false);edit=it} }
-    edit?.let { d-> Editor(app,d){edit=null} }
+    edit?.let { d-> if(d.isMeter)MeterEditor(app,d){edit=null} else Editor(app,d){edit=null} }
 }
 
 @Composable fun Picker(app:PanelApp,route:Route,close:()->Unit,select:(Device)->Unit){
@@ -184,11 +262,48 @@ internal fun icon(d:Device)=when {
         if(busy && code==null) LinearProgressIndicator(Modifier.fillMaxWidth())
         if(!busy && list.isEmpty()) Action(if(run==0)"连接并读取" else "重试",Icons.Rounded.Refresh,Modifier.fillMaxWidth(),enabled=mi || Home.valid(url) && token.isNotEmpty()){run++}
         if(list.isNotEmpty()){
-            Field("搜索设备名称或型号",search){search=it}
+            val meters=remember(list){list.filter{it.isMeter}}
+            var onlyMeters by remember{mutableStateOf(false)}
+            var samples by remember{mutableStateOf(emptyMap<String,Climate>())}
+            var refresh by remember{mutableIntStateOf(0)}
+            var reading by remember{mutableStateOf(false)}
+            LaunchedEffect(onlyMeters,refresh,cfg.mi){
+                if(!onlyMeters)return@LaunchedEffect
+                reading=true
+                try{
+                    samples=withContext(Dispatchers.IO){Xiaomi(cfg.mi).climates(meters)}
+                }catch(e:CancellationException){throw e}
+                catch(e:Exception){samples=meters.associate{it.key to Climate(issue=e.explain())}}
+                finally{reading=false}
+            }
+            Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically,
+                horizontalArrangement=Arrangement.spacedBy(8.dp)){
+                Field("搜索设备名称或型号",search,mod=Modifier.weight(1f)){search=it}
+                if(meters.isNotEmpty()){
+                    FilterChip(selected=onlyMeters,onClick={onlyMeters=!onlyMeters},label={Txt("温湿度计 · ${meters.size}",16,if(onlyMeters)Mint else White,true)})
+                    if(onlyMeters)IconButton(onClick={refresh++},enabled=!reading){
+                        Glyph(Icons.Rounded.Refresh,if(reading)Muted else Mint,24,"刷新全部温湿度")
+                    }
+                }
+            }
+            val choices=if(onlyMeters)meters else list
             LazyColumn(Modifier.fillMaxWidth().heightIn(max=230.dp)){
-                items(list.filter { it.name.contains(search,true) || it.model.contains(search,true) }){d->
-                    Column(Modifier.fillMaxWidth().clickable{select(d)}.padding(vertical=13.dp)){
-                        Txt(d.name,16,White,true);Txt(d.model,12,Muted)
+                items(choices.filter { it.name.contains(search,true) || it.model.contains(search,true) || it.isMeter && "温湿度计".contains(search) },key={it.key}){d->
+                    Row(Modifier.fillMaxWidth().clickable{select(d)}.padding(vertical=11.dp),
+                        verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(10.dp)){
+                        Column(Modifier.weight(1f)){
+                            Txt(d.name,17,White,true,Modifier.basicMarquee())
+                            Txt(d.model,13,Muted)
+                        }
+                        if(d.isMeter){
+                            val c=samples[d.key]
+                            when{
+                                c?.available==true -> Txt(c.compact,18,Mint,true)
+                                c!=null -> Txt(c.issue,14,Amber,modifier=Modifier.widthIn(max=190.dp),lines=2)
+                                onlyMeters -> Txt("读取中…",15,Muted)
+                                else -> Txt("温湿度计",15,Blue)
+                            }
+                        }
                     }
                     HorizontalDivider(color=Line)
                 }
@@ -247,7 +362,7 @@ internal fun icon(d:Device)=when {
         }
         when(d.rule){
             Rule.MANUAL -> Hint("仅手动控制。已有 HA 联动时建议保留此项。")
-            Rule.FACE -> Hint("检测到人脸时开，连续 30 秒未检测到人脸时关。需要在设置中启用前摄。")
+            Rule.PERSON -> Hint("检测到有人时开，连续 30 秒无人时关。需要在设置中启用前摄。")
             Rule.AMS -> {
                 Field("开启耗材，如 ABS, ASA",d.materials){d=d.copy(materials=it)}
                 val types=current.report.slots.map{it.type}.filter{it.isNotBlank()}.distinct()

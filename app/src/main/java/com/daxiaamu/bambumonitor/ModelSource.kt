@@ -1,6 +1,7 @@
 package com.daxiaamu.bambumonitor
 
 import java.io.File
+import androidx.compose.runtime.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.sync.withLock
 
@@ -8,7 +9,7 @@ private val plateName=Regex("""(?:^|/)plate_([1-9]\d{0,2})\.gcode$""",RegexOptio
 private fun stem(value:String)=value.substringAfterLast('/').trim().lowercase().removeSuffix(".3mf").removeSuffix(".gcode")
 
 internal data class ModelKey(val name:String,val file:String,val index:Int?,val task:String,val start:Long?){
-    val path=file.removePrefix("file://").removePrefix("/sdcard/").trimStart('/')
+    val path=file.removePrefix("ftp://").removePrefix("file://").removePrefix("/sdcard/").trimStart('/')
     val plate=index ?: plateName.find(path)?.groupValues?.get(1)?.toIntOrNull()
     val directory=("/"+path.substringBeforeLast('/',"")).takeIf{
         it!="/" && Listing.safe(it) && !it.endsWith("/Metadata",true) && it!="/tmp"
@@ -33,8 +34,11 @@ internal data class ModelKey(val name:String,val file:String,val index:Int?,val 
 }
 internal fun Report.modelKey()=ModelKey(name,gcodeFile,plateIndex,taskId,timing.start)
 
-internal data class ModelPreview(val plate:Plate?=null,val cloud:Cloud?=null,val note:String=""){
-    val available get()=cloud!=null || plate?.thumb!=null
+internal data class ModelPreview(val plate:Plate?=null,val print:PrintModel?=null,val note:String=""){
+    var issue by mutableStateOf<String?>(null)
+    val interactive get()=print!=null && issue==null
+    val available get()=interactive || plate?.thumb!=null
+    val status get()=if(issue==null)note else if(plate?.thumb!=null)"切片预览" else issue.orEmpty()
     val palette:IntArray get(){
         val tones=IntArray(64){0x53d9c2}
         val materials=plate?.materials.orEmpty()
@@ -48,14 +52,14 @@ internal data class ModelPreview(val plate:Plate?=null,val cloud:Cloud?=null,val
     }
 }
 internal suspend fun platePreview(file:File?,plate:Plate,example:Int?=null):ModelPreview{
-    val cloud=try{
+    val print=try{
         when{
-            example!=null -> withContext(Dispatchers.Default){Cloud.sample(example)}
+            example!=null -> withContext(Dispatchers.Default){DemoModels.sample(example)}
             file!=null -> readModel(file,plate)
             else -> null
         }
     }catch(e:CancellationException){throw e}catch(_:Exception){null}
-    return ModelPreview(plate,cloud,if(cloud!=null)"" else if(plate.thumb!=null)"切片预览" else "暂无模型预览")
+    return ModelPreview(plate,print,if(print!=null)"" else if(plate.thumb!=null)"切片预览" else "暂无模型预览")
 }
 
 internal data class SentModel(val item:CardItem,val model:ModelPreview,val at:Long){
@@ -77,15 +81,19 @@ internal suspend fun PanelApp.activePreview(key:ModelKey,report:(ModelPreview)->
     }
 
 internal suspend fun PanelApp.withPlate(card:SdCard,key:ModelKey,read:suspend (File,Plate)->ModelPreview):ModelPreview{
-    val root=card.list("/")
-    val dirs=listOfNotNull(key.directory,root.firstOrNull{it.folder && it.name.equals("cache",true)}?.path).distinct()
-    val all=root.toMutableList()
-    for(dir in dirs)all+=card.list(dir)
-    val item=key.locate(all)?:return ModelPreview(note="未匹配到文件")
+    val item=key.locate(card.taskFiles(key))?:return ModelPreview(note="未匹配到文件")
     val tmp=File.createTempFile("slice-",".tmp",cacheDir)
     try{
         val plates=card.download(item,tmp){}
         val plate=key.select(plates)?:return ModelPreview(note="盘号不明确")
         return read(tmp,plate)
     }finally{tmp.delete()}
+}
+
+internal suspend fun SdCard.taskFiles(key:ModelKey):List<CardItem>{
+    val root=list("/")
+    val dirs=listOfNotNull(key.directory,root.firstOrNull{it.folder && it.name.equals("cache",true)}?.path).distinct()
+    val all=root.toMutableList()
+    for(dir in dirs)all+=list(dir)
+    return all
 }

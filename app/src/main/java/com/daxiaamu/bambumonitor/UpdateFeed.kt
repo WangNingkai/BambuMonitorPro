@@ -86,10 +86,11 @@ internal fun choosePointer(votes:Map<String,Pointer>,previous:Pointer?):Pointer 
     return winner
 }
 
-private fun source(host:String,path:String)=when(host){
+internal fun updateSource(host:String,path:String)=when(host){
     AUTHORITY -> "https://$host/repos/$REPO/contents/$path?ref=main"
     "raw.githubusercontent.com" -> "https://$host/$REPO/main/$path"
-    "cdn.statically.io" -> "https://$host/gh/$REPO/main/$path"
+    // Both Statically and jsDelivr accept @main directly. Statically's
+    // legacy /main/ URL redirects through HTTP, which the client rejects.
     else -> "https://$host/gh/$REPO@main/$path"
 }
 internal val updateHttp by lazy {
@@ -102,7 +103,7 @@ internal fun updateRequest(url:String)=Request.Builder().url(url.toHttpUrl().new
     .header("Accept",if(url.startsWith("https://api.github.com/")) "application/vnd.github.raw+json" else "*/*").build()
 
 private suspend fun readSource(host:String,path:String):ByteArray=suspendCancellableCoroutine { cont ->
-    val call=updateHttp.newCall(updateRequest(source(host,path)))
+    val call=updateHttp.newCall(updateRequest(updateSource(host,path)))
     call.timeout().timeout(9,TimeUnit.SECONDS)
     cont.invokeOnCancellation { call.cancel() }
     call.enqueue(object:Callback{
@@ -110,7 +111,8 @@ private suspend fun readSource(host:String,path:String):ByteArray=suspendCancell
         override fun onResponse(call:Call,response:Response){
             val bytes=try {
                 response.use {
-                    require(it.code==200 && it.request.url.isHttps)
+                    if(it.code!=200)throw IOException("HTTP ${it.code}")
+                    require(it.request.url.isHttps)
                     val body=it.body!!
                     require(body.contentLength()<=JSON_LIMIT)
                     val stream=body.source()
@@ -125,11 +127,17 @@ private suspend fun readSource(host:String,path:String):ByteArray=suspendCancell
 
 internal suspend fun fetchRelease(channel:String,previous:Pointer?):String=coroutineScope {
     val hosts=BuildConfig.UPDATE_HOSTS.split(',')
+    val failures=java.util.concurrent.ConcurrentHashMap<String,String>()
+    fun failed(host:String,e:Exception):Nothing? {
+        // Report only the configured source and status, never response text or URLs.
+        failures[host]=e.message?.takeIf{it.matches(Regex("HTTP [0-9]{3}"))} ?: e.javaClass.simpleName
+        return null
+    }
     val results=Channel<Pair<String,Pointer?>>(hosts.size)
     val jobs=hosts.map { host -> launch {
         val vote=try {
             parsePointer(readSource(host,"updates/$channel.json").decodeToString(),channel,Instant.now())
-        }catch(e:CancellationException){throw e}catch(_:Exception){null}
+        }catch(e:CancellationException){throw e}catch(e:Exception){failed(host,e)}
         results.send(host to vote)
     }}
     val votes=mutableMapOf<String,Pointer>()
@@ -141,7 +149,10 @@ internal suspend fun fetchRelease(channel:String,previous:Pointer?):String=corou
     while(remaining>0 && AUTHORITY !in votes){collect();remaining--}
     withTimeoutOrNull(650L){while(remaining>0){collect();remaining--}}
     jobs.forEach{it.cancel()}
-    val pointer=choosePointer(votes,previous)
+    val pointer=try { choosePointer(votes,previous) } catch(e:Exception){
+        android.util.Log.w("PanelUpdate","No agreement for $channel: valid=${votes.keys}, cached=${previous?.revision}, errors=$failures")
+        throw e
+    }
     // Fetch immutable bytes from any mirror. Only the accepted digest grants authority.
     val bodies=Channel<String?>(hosts.size)
     val downloads=hosts.map { host -> launch {
@@ -149,7 +160,7 @@ internal suspend fun fetchRelease(channel:String,previous:Pointer?):String=corou
             val bytes=readSource(host,pointer.path)
             require(bytes.sha256()==pointer.sha)
             bytes.decodeToString(throwOnInvalidSequence=true)
-        }catch(e:CancellationException){throw e}catch(_:Exception){null}
+        }catch(e:CancellationException){throw e}catch(e:Exception){failed(host,e)}
         bodies.send(raw)
     }}
     repeat(hosts.size){
@@ -160,5 +171,6 @@ internal suspend fun fetchRelease(channel:String,previous:Pointer?):String=corou
             return@coroutineScope body
         }
     }
+    android.util.Log.w("PanelUpdate","Manifest unavailable for $channel: $failures")
     error("No verified manifest")
 }

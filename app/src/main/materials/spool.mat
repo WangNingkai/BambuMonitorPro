@@ -1,0 +1,20 @@
+// matc -p mobile -a opengl -o app/src/main/assets/filament/spool.filamat app/src/main/materials/spool.mat
+material {
+    name : PrintedPolymer,
+    shadingModel : lit,
+    requires : [color]
+}
+fragment {
+    void material(inout MaterialInputs m) {
+        // The uploaded tangent basis is identity in object/world space.
+        // Derive the flat face normal, retaining hard edges with 8 shared vertices.
+        highp vec3 p = getWorldPosition();
+        highp vec3 n = normalize(cross(dFdx(p), dFdy(p)));
+        m.normal = dot(n, getWorldViewVector()) < 0.0 ? -n : n;
+        prepareMaterial(m);
+        m.baseColor = vec4(pow(getColor().rgb, vec3(2.2)), 1.0);
+        m.roughness = 0.56;
+        m.metallic = 0.0;
+        m.reflectance = 0.36;
+    }
+}

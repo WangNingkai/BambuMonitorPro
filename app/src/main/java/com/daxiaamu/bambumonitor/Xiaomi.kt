@@ -129,6 +129,9 @@ class Xiaomi(session:String) {
         if(result.optInt("code")!=0) throw DeviceError("米家请求失败 ${result.optInt("code")}，请检查授权")
         return result.get("result")
     }
+    fun climates(devices:List<Device>):Map<String,Climate> =
+        readClimates(devices){params->call("/miotspec/prop/get",params) as JSONArray}
+
     fun devices():List<Device> {
         val list=mutableListOf<JSONObject>()
         val homes=runCatching {
@@ -159,6 +162,7 @@ class Xiaomi(session:String) {
         }.sortedBy { it.name }
     }
     fun state(d:Device,value:Boolean?,fresh:Boolean=false):Boolean {
+        if(d.isMeter)throw DeviceError("温湿度计仅读取数据")
         val path=if(value==null) "/miotspec/prop/get" else "/miotspec/prop/set"
         val result=call(path,cloudRequest(d,value,fresh)) as JSONArray
         return readResult(result,value)

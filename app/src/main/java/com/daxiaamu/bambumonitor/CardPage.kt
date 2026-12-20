@@ -29,7 +29,7 @@ private fun CardItem.displaySize()=when{
 }
 private val examples=listOf(CardItem("/cache",true,0),CardItem("/折叠支架.gcode.3mf",false,2183025),
     CardItem("/螺旋花瓶.gcode.3mf",false,12400000),CardItem("/测试方块.gcode",false,181245))
-private fun Throwable.cardError()=when(this){
+internal fun Throwable.cardError()=when(this){
     is DeviceError->detail
     is java.util.zip.ZipException->"切片包已损坏或格式不支持"
     is IOException->"读取失败，请检查存储卡和局域网"
@@ -75,7 +75,7 @@ private fun Throwable.cardError()=when(this){
     val tick by produceState(now(),visible){while(visible){value=now();delay(600)}}
     val reason=when{
         !visible || !online->"打印机未连接"
-        demo->r.manualBlock
+        demo->r.idleBlock
         until>tick->"请等待上一条指令完成"
         else->link.controlBlock(tick)
     }
@@ -93,7 +93,7 @@ private fun Throwable.cardError()=when(this){
         message="";loading=false;plates=emptyList();slice=null;preview=null
         if(!visible || !online){
             completedRefresh=-1
-            if(!online){directory=null;message="请先连接 P1S"}
+            if(!online){directory=null;message="请先连接打印机"}
             return@LaunchedEffect
         }
         val item=selected
@@ -229,22 +229,9 @@ private fun Throwable.cardError()=when(this){
     LaunchedEffect(r.state,r.busyAms){confirm=null}
     confirm?.let{plan->
         val warning=reason?:plan.blocked(r)
-        Sheet(if(demo)"演示打印" else "确认在 P1S 上打印？",{if(!sending)confirm=null}){
-            Txt(plan.item.path,18,White,true,lines=4)
-            Txt(if(plan.item.raw)"原始 G-code · 按文件中的指令运行" else
-                "第 ${plan.plate.number} 盘 · "+(if(plan.ams)plan.plate.materials.joinToString("  "){"${it.index} → ${slotName(plan.mapping[it.index]?.number?:255)}"} else "外置料架")+
-                (if(plan.level)" · 自动调平" else " · 不调平")+(if(plan.timelapse)" · 延时摄影" else ""),17,Mint,true,lines=12)
-            if(plan.ams){
-                val amounts=plan.plate.materials.mapNotNull{m->m.grams?.let{g->plan.mapping[m.index]?.number?.let{it to g}}}
-                    .groupBy({it.first},{it.second}).mapValues{it.value.sum()}
-                if(amounts.isNotEmpty()){
-                    val short=amounts.any{(slot,g)->r.slots.find{it.number==slot}?.remainingGrams?.let{it<g}==true}
-                    Txt((if(short)"余量可能不足 · " else "预计用料  ")+amounts.entries.joinToString("  "){
-                        slotName(it.key)+" "+String.format(Locale.ROOT,"%.1f g",it.value)
-                    },17,if(short)Red else White,true,lines=6)
-                }
-            }
-            Txt(warning?:"请确认切片匹配 P1S、喷嘴、打印板和耗材。移除旧成品并清空运动范围，启动后会加热并移动。",17,Amber,lines=4)
+        Sheet(if(demo)"演示打印" else "确认在 ${r.modelTitle} 上打印？",{if(!sending)confirm=null}){
+            PrintSummary(plan,r)
+            Txt(warning?:"请确认切片匹配 ${r.modelTitle}、喷嘴、打印板和耗材。移除旧成品并清空运动范围，启动后会加热并移动。",17,Amber,lines=4)
             Row(horizontalArrangement=Arrangement.spacedBy(8.dp)){
                 Action("取消",Icons.Rounded.Close,Modifier.weight(1f),White,enabled=!sending){confirm=null}
                 Action(if(sending)"正在核对…" else "确认开打",Icons.Rounded.Print,Modifier.weight(1f),enabled=!sending && warning==null,filled=true){
@@ -269,12 +256,8 @@ private fun Throwable.cardError()=when(this){
     file:File?,demo:Boolean,publish:(ModelPreview)->Unit,confirm:(PrintPlan)->Unit){
     var page by remember{mutableIntStateOf(0)}
     val plate=plates[page]
-    var ams by remember(plate){mutableStateOf(plate.materials.isNotEmpty() && (plate.materials.size>1 || r.slots.isNotEmpty()))}
-    var mapping by remember(plate){mutableStateOf<Map<Int,Spool>>(emptyMap())}
-    var picking by remember(plate){mutableStateOf<Material?>(null)}
-    var level by remember{mutableStateOf(true)}
-    var lapse by remember{mutableStateOf(false)}
-    val plan=PrintPlan(item,plate,ams,mapping,level,lapse)
+    var plan by remember(plate){mutableStateOf(PrintPlan(item,plate,plate.materials.isNotEmpty() &&
+        (plate.materials.size>1 || r.slots.isNotEmpty()),emptyMap()))}
     val warning=reason ?: plan.blocked(r)
     Row(Modifier.fillMaxSize(),horizontalArrangement=Arrangement.spacedBy(10.dp)){
         Column(Modifier.weight(.85f).fillMaxHeight().clip(rounded).background(SurfaceColor).padding(10.dp),
@@ -298,26 +281,49 @@ private fun Throwable.cardError()=when(this){
         Column(Modifier.weight(1.15f).fillMaxHeight(),verticalArrangement=Arrangement.spacedBy(6.dp)){
             Column(Modifier.weight(1f).fillMaxWidth().clip(rounded).background(SurfaceColor)
                 .verticalScroll(rememberScrollState()).padding(horizontal=14.dp,vertical=4.dp)){
-                if(item.raw)Txt("原始 G-code 使用文件中的温度、运动和进料指令。请确认文件可信且为本机切片。",17,Amber,lines=6)
-                else{
-                    if(plate.materials.isNotEmpty())SwitchRow("使用 AMS",ams){ams=it}
-                    if(ams)plate.materials.forEach{material->
-                        val slot=mapping[material.index]
-                        Row(Modifier.fillMaxWidth().heightIn(min=48.dp).clickable{picking=material},
-                            verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(8.dp)){
-                            val color=runCatching{Color(android.graphics.Color.parseColor("#"+material.color))}.getOrDefault(Muted)
-                            Glyph(Icons.Rounded.Album,color,23)
-                            Txt("${material.index}  ${material.type}",17,White,true,Modifier.weight(1f))
-                            Txt(if(slot==null)"选择料槽  ›" else slotName(slot.number)+"  ›",17,Mint,true)
-                        }
-                    }else Hint(if(plate.materials.isEmpty())"未读到耗材配置，只可用外置料架" else "将使用外置料架")
-                    SwitchRow("自动调平",level){level=it}
-                    SwitchRow("延时摄影",lapse){lapse=it}
-                }
+                PrintOptions(plan,r){plan=it}
             }
             if(warning!=null)Txt(warning,16,Amber,true,lines=2)
             Action("开始打印",Icons.Rounded.Print,Modifier.fillMaxWidth(),filled=true,enabled=warning==null && !sending){confirm(plan)}
         }
+    }
+}
+
+@Composable internal fun PrintSummary(plan:PrintPlan,r:Report){
+    Txt(plan.item.path,18,White,true,lines=4)
+    Txt(if(plan.item.raw)"原始 G-code · 按文件中的指令运行" else
+        "第 ${plan.plate.number} 盘 · "+(if(plan.ams)plan.plate.materials.joinToString("  "){"${it.index} → ${plan.mapping[it.index]?.let{s->slotName(s.number)}?:"待选择"}"} else "外置料架")+
+        (if(plan.level)" · 自动调平" else " · 不调平")+(if(plan.timelapse)" · 延时摄影" else ""),17,Mint,true,lines=12)
+    if(plan.ams){
+        val amounts=plan.plate.materials.mapNotNull{m->m.grams?.let{g->plan.mapping[m.index]?.number?.let{it to g}}}
+            .groupBy({it.first},{it.second}).mapValues{it.value.sum()}
+        if(amounts.isNotEmpty()){
+            val short=amounts.any{(slot,g)->r.slots.find{it.number==slot}?.remainingGrams?.let{it<g}==true}
+            Txt((if(short)"余量可能不足 · " else "预计用料  ")+amounts.entries.joinToString("  "){
+                slotName(it.key)+" "+String.format(Locale.ROOT,"%.1f g",it.value)
+            },17,if(short)Red else White,true,lines=6)
+        }
+    }
+}
+
+@Composable internal fun PrintOptions(plan:PrintPlan,r:Report,change:(PrintPlan)->Unit){
+    val (item,plate,ams,mapping,level,lapse)=plan
+    var picking by remember(plate){mutableStateOf<Material?>(null)}
+    if(item.raw)Txt("原始 G-code 使用文件中的温度、运动和进料指令。请确认文件可信且为本机切片。",17,Amber,lines=6)
+    else{
+        if(plate.materials.isNotEmpty())SwitchRow("使用 ${r.amsTitle}",ams){change(plan.copy(ams=it))}
+        if(ams)plate.materials.forEach{material->
+            val slot=mapping[material.index]
+            Row(Modifier.fillMaxWidth().heightIn(min=48.dp).clickable{picking=material},
+                verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(8.dp)){
+                val color=runCatching{Color(android.graphics.Color.parseColor("#"+material.color))}.getOrDefault(Muted)
+                Glyph(Icons.Rounded.Album,color,23)
+                Txt("${material.index}  ${material.type}",17,White,true,Modifier.weight(1f))
+                Txt(if(slot==null)"选择料槽  ›" else slotName(slot.number)+"  ›",17,Mint,true)
+            }
+        }else Hint(if(plate.materials.isEmpty())"未读到耗材配置，只可用外置料架" else "将使用外置料架")
+        SwitchRow("自动调平",level){change(plan.copy(level=it))}
+        SwitchRow("延时摄影",lapse){change(plan.copy(timelapse=it))}
     }
     picking?.let { m->
         Sheet("耗材 ${m.index} · ${m.type} 选择料槽",{picking=null}){
@@ -326,7 +332,7 @@ private fun Throwable.cardError()=when(this){
             available.forEach { s->
                 val same=m.type.isBlank() || s.type.equals(m.type,true)
                 Row(Modifier.fillMaxWidth().clip(rounded).background(Line)
-                    .clickable(enabled=same){mapping=mapping+(m.index to s);picking=null}.padding(12.dp),
+                    .clickable(enabled=same){change(plan.copy(mapping=mapping+(m.index to s)));picking=null}.padding(12.dp),
                     verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(10.dp)){
                     val color=runCatching{Color(android.graphics.Color.parseColor("#"+s.color))}.getOrDefault(Muted)
                     Glyph(Icons.Rounded.Album,color,28)

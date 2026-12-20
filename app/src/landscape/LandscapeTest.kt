@@ -63,6 +63,15 @@ private fun render(w:Int,h:Int,prefix:String) {
         if(prefix=="update-"){
             val prefs=app.getSharedPreferences("github_updates",0)
             runBlocking {
+                val raw=exampleUpdate()+"\n"
+                val pointer=Pointer(parseRelease(raw,"stable").revision,raw.toByteArray().sha256())
+                prefs.edit().putString("stable",raw+"    ").commit()
+                repeat(2){
+                    val reload=PanelUpdates(app,this){_,previous->check(previous==pointer);raw}
+                    check(reload.check(true).isSuccess)
+                    check(prefs.getString("stable",null)==encodeManifest(raw))
+                }
+                prefs.edit().clear().commit()
                 var requests=0
                 val gate=CompletableDeferred<Unit>()
                 val client=PanelUpdates(app,this){_,_-> requests++;gate.await();exampleUpdate() }
@@ -200,7 +209,7 @@ private fun render(w:Int,h:Int,prefix:String) {
         click("智能");frame("devices");checkRail("智能");check(!badge("实时画面"))
         check(hasText("添加设备") && hasText("添加") && !hasText("扫码连接米家"))
         val devices=listOf(
-            Device(name="工作灯",route=Route.HA,rule=Rule.FACE),
+            Device(name="工作灯",route=Route.HA,rule=Rule.PERSON),
             Device(name="排风扇",route=Route.MI,rule=Rule.AMS,materials="ABS,ASA,PC,PA,PA-CF,PETG-CF,ABS-GF",delayMin=15),
             Device(name="照明灯带",route=Route.LAN),
             Device(name="辅助排风",route=Route.MI)
@@ -226,6 +235,19 @@ private fun render(w:Int,h:Int,prefix:String) {
             shadowOf(Looper.getMainLooper()).idleFor(400,TimeUnit.MILLISECONDS)
             check(!sheet.isShowing)
         }
+        val meters=listOf(Device(name="打印间",route=Route.MI,model="miaomiaoce.sensor_ht.t2",id="m1"),
+            Device(name="干燥箱",route=Route.MI,model="xiaomi.sensor_ht.mini",id="m2"))
+        activity.app.readings.value=activity.app.readings.value+meters.mapIndexed{i,d->
+            d.key to Reading(busy=true,note="",climate=Climate(23.5+i,42.0-i*25))
+        }
+        activity.app.config.value=original.copy(devices=meters+devices.take(2))
+        click("首页")
+        frame("home-climate")
+        check(hasText("23.5°C   42%"))
+        click("智能")
+        frame("climate")
+        check(hasText("23.5°C") && hasText("42%") && hasText("打印间"))
+        check(!hasText("联动") && !hasText("温湿度联动"))
         click("首页")
         activity.app.config.value=original
         activity.app.readings.value=emptyMap()
@@ -245,10 +267,16 @@ private fun render(w:Int,h:Int,prefix:String) {
             check(states.none{badge(it)})
             app.cameraNote.value=previous
         }
+        // Robolectric has no Android Filament JNI or EGL context. Exercise the
+        // unsupported-device state here, and run GrilleProbe for real GPU frames.
         fun waitModel(){
             repeat(30){
                 if(it%5==0) frame("loading-model")
                 shadowOf(Looper.getMainLooper()).idleFor(100,TimeUnit.MILLISECONDS)
+                if(hasText("当前无法显示 3D 预览")){
+                    check(!hasText("3D") && !hasText("拖动旋转 · 双指缩放"))
+                    return
+                }
                 if(nodes(root.semanticsOwner.rootSemanticsNode).any{
                     it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains("三维打印模型")==true})return
                 Thread.sleep(100)
@@ -423,7 +451,7 @@ private fun render(w:Int,h:Int,prefix:String) {
                 check(actions.none{it.boundsInRoot.width>w*.8f && it.boundsInRoot.height>h*.8f})
             }
             click("放大画面");waitModel();checkBackPosition(frame("model-full"),0);checkFullscreen();checkPage("3D 模拟")
-            check(hasText("拖动旋转 · 双指缩放"))
+            if(!hasText("当前无法显示 3D 预览"))check(hasText("拖动旋转 · 双指缩放"))
             click("返回工作台");waitModel();frame("model-return")
             check(!hasText("暂停") && !hasText("标准") && !hasText("停止"))
             click("下一画面");frame("demo-camera");checkPage("机内实况")
@@ -530,6 +558,40 @@ private fun render(w:Int,h:Int,prefix:String) {
         machine()
         openLiveFromHome();frame("video");checkPage("机内实况")
         activity.onBackPressedDispatcher.onBackPressed();frame("home")
+        if(prefix=="8t-"){
+            fun dialogNodes():List<SemanticsNode>{
+                shadowOf(Looper.getMainLooper()).idleFor(500,TimeUnit.MILLISECONDS)
+                val dialog=checkNotNull(org.robolectric.shadows.ShadowDialog.getLatestDialog())
+                check(dialog.isShowing)
+                val content=checkNotNull(composeRoot(dialog.window!!.decorView))
+                val panel=content as View
+                panel.measure(View.MeasureSpec.makeMeasureSpec(w,View.MeasureSpec.AT_MOST),
+                    View.MeasureSpec.makeMeasureSpec(h,View.MeasureSpec.AT_MOST))
+                panel.layout(0,0,panel.measuredWidth,panel.measuredHeight)
+                val tree=nodes(content.semanticsOwner.rootSemanticsNode)
+                if(tree.any{it.config.getOrNull(SemanticsProperties.Text)?.any{s->s.text=="一键重打"}==true}){
+                    val shot=Bitmap.createBitmap(panel.width,panel.height,Bitmap.Config.ARGB_8888)
+                    panel.draw(Canvas(shot))
+                    File("build/preview/8t-reprint.png").outputStream().use{shot.compress(Bitmap.CompressFormat.PNG,100,it)}
+                    shot.recycle()
+                }
+                return tree
+            }
+            fun dialogClick(label:String){
+                val button=dialogNodes().single{node->node.config.contains(SemanticsActions.OnClick) &&
+                    node.config.getOrNull(SemanticsProperties.Text)?.any{it.text==label}==true}
+                check(!button.config.contains(SemanticsProperties.Disabled))
+                check(button.config[SemanticsActions.OnClick].action!!.invoke())
+            }
+            click(sample.name)
+            check(dialogNodes().none{it.config.getOrNull(SemanticsProperties.Text)?.any{s->s.text=="一键重打"}==true})
+            (org.robolectric.shadows.ShadowDialog.getLatestDialog() as androidx.activity.ComponentDialog)
+                .onBackPressedDispatcher.onBackPressed()
+            frame("active-detail-back")
+            click("停止");dialogClick("确认停止");frame("demo-idle")
+            click(sample.name);dialogClick("一键重打");frame("demo-repeat")
+            check(hasText("打印中") && hasText("0%") && hasText("螺旋花瓶.gcode.3mf"))
+        }
         click("退出演示");frame("exit")
         if(prefix=="8t-"){
             val printer=activity.app.bambu
@@ -553,6 +615,99 @@ private fun render(w:Int,h:Int,prefix:String) {
                 }
             }
             val withTemps=printer.status.value
+            val original=app.config.value
+            for(name in listOf("a1","mini","p3c","h3c")){
+                val rack=Rack.entries.find{it.model.equals(name,true)}
+                val kind=if(rack!=null)null else if(name=="mini")PrinterKind.A1_MINI else PrinterKind.A1
+                val prefixId=rack?.prefix ?: requireNotNull(kind).prefix
+                app.config.value=original.copy(printer=Printer("192.168.1.2",prefixId+"000000000000","testtest"))
+                val spoolList=List(rack?.count ?: 4){i->
+                    val base=withTemps.report.slots[i%4]
+                    val number=(rack?.base ?: 0)+i
+                    if(i==5)Spool(number) else base.copy(number=number)
+                }
+                val unit=rack?.unit ?: 0
+                printer.status.value=withTemps.copy(report=withTemps.report.copy(kind=kind,rack=rack,
+                    slots=spoolList,tray=spoolList.last().number,trayMask=null,light=true,chamberTemp=if(rack==null)null else 38.0,
+                    amsTemps=mapOf(unit to 29.5),amsHumidity=mapOf(unit to AmsHumidity(28))),at=now())
+                frame("$name-art")
+                check(hasText(rack?.model ?: requireNotNull(kind).title))
+                click("放大画面");val illuminated=frame("$name-full")
+                if(rack!=null){
+                    val on=printer.status.value
+                    printer.status.value=on.copy(report=on.report.copy(light=false))
+                    frame("$name-dimming").recycle()
+                    val off=frame("$name-off")
+                    val large=rack==Rack.H3C
+                    val k=h*.91f/if(large)816 else 788
+                    // The bright strip on the crown should disappear even outside the reel cutout.
+                    for(x in 460..680 step 4){
+                        val px=(w*.5f+(x-(if(large)517 else 520))*k).toInt()
+                        for(y in 2..8){
+                            val py=(h*.045f+y*k).toInt()
+                            check(android.graphics.Color.green(illuminated.getPixel(px,py))<115){"$name lid glare at $x,$y"}
+                        }
+                    }
+                    fun lightGain(x:Int,y:Int):Int{
+                        val px=(w*.5f+(x-(if(large)517 else 520))*k).toInt()
+                        val py=(h*.045f+(y-(if(large)89 else 116))*k).toInt()
+                        return android.graphics.Color.green(illuminated.getPixel(px,py))-
+                            android.graphics.Color.green(off.getPixel(px,py))
+                    }
+                    val top=if(large)471 else 512
+                    for(y in top until top+96 step 3)for(x in 310..550 step 3){
+                        check(lightGain(x,y)==0){"$name rack lit at $x,$y"}
+                    }
+                    check(lightGain(if(large)551 else 545,675)==0)
+                    check(lightGain(402,665)>20 && lightGain(425,if(large)734 else 774)>20)
+                    off.recycle()
+                    // Rear T2 is visible through the roof, to the right of front T3.
+                    val colors=listOf("DA191D","FFC226","F1EEEE","121212")
+                    val reference=spoolList.mapIndexed{i,s->
+                        when(i){
+                            4 -> Spool(s.number,"PLA-S","000000",97,transparent=true)
+                            in colors.indices -> Spool(s.number,"PLA",colors[i],96)
+                            else -> Spool(s.number)
+                        }
+                    }
+                    printer.status.value=on.copy(report=on.report.copy(slots=reference,tray=reference[4].number))
+                    frame("$name-depth-settling").recycle()
+                    val depth=frame("$name-depth")
+                    val px=(w*.5f+(if(large)-58f else -31f)*k).toInt()
+                    val py=(h*.045f+(if(large)31 else 37)*k).toInt()
+                    val pixel=depth.getPixel(px,py)
+                    check(android.graphics.Color.red(pixel)>android.graphics.Color.green(pixel)+18 &&
+                        android.graphics.Color.green(pixel)>android.graphics.Color.blue(pixel)+32){"$name T2 not visible through roof"}
+                    // The gap between T1 and T3 must remain darker than both rolls.
+                    val gapX=if(large)332 else 365
+                    fun frontRed(x:Int):Int {
+                        val col=(w*.5f+(x-(if(large)517 else 520))*k).toInt()
+                        val row=(h*.045f+(if(large)116 else 122)*k).toInt()
+                        return android.graphics.Color.red(depth.getPixel(col,row))
+                    }
+                    val gap=(gapX-3..gapX+3).maxOf{frontRed(it)}
+                    check(gap+55<minOf(frontRed(gapX-27),frontRed(gapX+30))){"$name T1/T3 gap missing"}
+                    check(frontRed(gapX+(if(large)92 else 98))>130){"$name transparent T5 rendered black"}
+                    depth.recycle()
+                    printer.status.value=on
+                }
+                illuminated.recycle()
+                click("返回工作台");frame("$name-back")
+                if(rack!=null){
+                    click("耗材");frame("$name-rack")
+                    check(hasText("T1") && hasText("T${rack.count}") && hasText("湿度 28%"))
+                    val tree=nodes(root.semanticsOwner.unmergedRootSemanticsNode)
+                    val positions=(1..rack.count).map{i->
+                        tree.single{it.config.getOrNull(SemanticsProperties.Text)?.any{t->t.text=="T$i"}==true}.boundsInRoot.center
+                    }
+                    check(positions.zipWithNext().all{(a,b)->a.x<b.x})
+                    check(positions.all{it.x in 0f..w.toFloat() && it.y in 0f..h.toFloat()})
+                    check(positions.withIndex().all{(i,p)->if(i%2==0)p.y>h*.5f else p.y<h*.5f})
+                    click("首页");frame("$name-home")
+                }
+            }
+            app.config.value=original
+            printer.status.value=withTemps
             printer.status.value=withTemps.copy(report=withTemps.report.copy(chamberTemp=null,amsTemps=emptyMap()))
             frame("no-enclosure")
             check(!hasText("腔温") && hasText("PLA") && !hasText("26°"))
@@ -654,6 +809,32 @@ private fun render(w:Int,h:Int,prefix:String) {
             checkTransfer("X+","确认执行")
             checkTransfer("Y+","确认执行")
             checkTransfer("床升","确认执行")
+            for(kind in listOf(PrinterKind.A1,PrinterKind.A1_MINI)){
+                printer.status.value=single.copy(report=single.report.copy(kind=kind,homeBits=7),at=now())
+                frame("controls-"+kind.name.lowercase())
+                check(!hasText("床升") && !hasText("床降"))
+                for(label in listOf("X+","Y+","头升","头降","回零","进料","退料"))check(enabled(label)){label}
+                checkTransfer("头升","确认执行")
+                checkTransfer("头降","确认执行")
+                fun dialogLabels():List<String>{
+                    shadowOf(Looper.getMainLooper()).idleFor(350,TimeUnit.MILLISECONDS)
+                    val dialog=checkNotNull(org.robolectric.shadows.ShadowDialog.getLatestDialog())
+                    check(dialog.isShowing)
+                    val d=checkNotNull(composeRoot(dialog.window!!.decorView))
+                    val labels=nodes(d.semanticsOwner.rootSemanticsNode).flatMap {
+                        it.config.getOrNull(SemanticsProperties.Text).orEmpty().map { text->text.text }
+                    }
+                    (dialog as androidx.activity.ComponentDialog).onBackPressedDispatcher.onBackPressed()
+                    shadowOf(Looper.getMainLooper()).idleFor(350,TimeUnit.MILLISECONDS)
+                    return labels
+                }
+                click("热床")
+                val presets=dialogLabels()
+                check(if(kind==PrinterKind.A1_MINI)"80°" in presets && "90°" !in presets else "90°" in presets)
+                click("风扇")
+                val fans=dialogLabels()
+                check("部件冷却" in fans && "辅助散热" !in fans && "机箱排风" !in fans)
+            }
             // Losing the Z flag on the same page must re-lock Z, not leave a stale permit.
             printer.status.value=single.copy(report=unhomed.merge(json("home_flag" to 0x803)),at=now())
             frame("partial-homing")
@@ -670,7 +851,14 @@ private fun render(w:Int,h:Int,prefix:String) {
             showFailed(failed,"failed-controls")
             check(hasText("打印失败") && hasText("XYZ 已回零"))
             for(label in listOf("X+","Y+","床升","床降","回零"))check(enabled(label)){label}
-            for(label in listOf("挤出","退料","进料"))check(!enabled(label)){label}
+            for(label in listOf("挤出","回抽"))check(enabled(label)){label}
+            check(enabled("进料") && enabled("退料"))
+            checkTransfer("退料","确认退料")
+            click("耗材");frame("failed-ams")
+            check(hasText("点选料槽进料 · 点当前槽退料") && !hasText("仅空闲或完成后可操作"))
+            checkTransfer("A1","确认退料")
+            checkTransfer("A3","确认进料")
+            click("设备");showFailed(failed,"failed-device-return")
             checkTransfer("X+","确认执行")
             fun dialogClick(label:String){
                 shadowOf(Looper.getMainLooper()).idleFor(350,TimeUnit.MILLISECONDS)
@@ -685,18 +873,45 @@ private fun render(w:Int,h:Int,prefix:String) {
                 check(key.config[SemanticsActions.OnClick].action!!.invoke())
             }
             click("喷嘴");dialogClick("设置温度");dialogClick("取消")
+            click("热床");dialogClick("设置温度");dialogClick("取消")
+            showFailed(failed.copy(nozzle=220.0),"failed-hot")
+            checkTransfer("挤出","确认执行")
+            checkTransfer("回抽","确认执行")
+            click("风扇");dialogClick("满速")
+            shadowOf(Looper.getMainLooper()).idleFor(350,TimeUnit.MILLISECONDS)
+            val fanDialog=checkNotNull(org.robolectric.shadows.ShadowDialog.getLatestDialog())
+            val fanRoot=checkNotNull(composeRoot(fanDialog.window!!.decorView))
+            val applyFan=nodes(fanRoot.semanticsOwner.rootSemanticsNode).single{
+                it.config.contains(SemanticsActions.OnClick) &&
+                    it.config.getOrNull(SemanticsProperties.Text)?.any{s->s.text=="应用 100%"}==true
+            }
+            check(!applyFan.config.contains(SemanticsProperties.Disabled))
+            (fanDialog as androidx.activity.ComponentDialog).onBackPressedDispatcher.onBackPressed()
+            shadowOf(Looper.getMainLooper()).idleFor(350,TimeUnit.MILLISECONDS)
             showFailed(failed.copy(error=0x07008003),"failed-unload")
-            check(hasText("AMS 退料失败 · 逐次确认") && enabled("X+") && !enabled("退料"))
+            check(!enabled("挤出") && !enabled("回抽"))
+            check(hasText("AMS 退料失败 · 逐次确认") && enabled("X+") && !enabled("退料") && !enabled("进料"))
             checkTransfer("床升","确认执行")
             click("喷嘴");dialogClick("设置温度");dialogClick("取消")
             showFailed(failed.copy(error=1),"failed-error")
             check(!enabled("X+") && hasText("请先处理打印机报错"))
             showFailed(failed.copy(error=0x0300400C),"failed-cancelled")
-            check(enabled("X+") && hasText("已取消"))
+            check(enabled("挤出") && enabled("回抽"))
+            click("热床");dialogClick("停止加热");dialogClick("取消")
+            check(enabled("X+") && enabled("退料") && enabled("进料") && hasText("已取消"))
+            checkTransfer("退料","确认退料")
+            showFailed(failed.copy(tray=255),"failed-unloaded")
+            check(!enabled("退料") && enabled("进料"))
+            click("进料");dialogClick("A3    ABS");dialogClick("取消")
+            click("耗材");frame("failed-reload")
+            check(hasText("点选料槽进料"))
+            checkTransfer("A3","确认进料")
+            click("设备")
             showFailed(failed.copy(amsState=260),"failed-busy")
-            check(!enabled("回零") && hasText("AMS 正在换料"))
+            check(!enabled("挤出") && !enabled("回抽"))
+            check(!enabled("回零") && !enabled("退料") && !enabled("进料") && hasText("AMS 正在换料"))
             showFailed(failed,"failed-stale",15000L)
-            check(!enabled("床升")){"stale panel now=${now()} at=${printer.status.value.at} reason=${printer.status.value.staleBlock(now())}"}
+            check(!enabled("床升") && !enabled("退料") && !enabled("进料")){"stale panel now=${now()} at=${printer.status.value.at} reason=${printer.status.value.staleBlock(now())}"}
             printer.status.value=single.copy(report=failed,at=now())
             printer.manualUntil.value=now()+4000
             frame("locked-machine")
@@ -746,7 +961,7 @@ private fun render(w:Int,h:Int,prefix:String) {
             it.config.getOrNull(SemanticsProperties.Text)?.any{s->s.text.contains("最低亮度")}==true
         })
         val beforeHelp=activity.app.config.value
-        click("前摄人在检测说明")
+        click("前摄人体检测说明")
         shadowOf(Looper.getMainLooper()).idleFor(400,TimeUnit.MILLISECONDS)
         val help=checkNotNull(org.robolectric.shadows.ShadowDialog.getLatestDialog())
         check(help.isShowing)

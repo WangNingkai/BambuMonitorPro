@@ -13,7 +13,9 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleService
 import androidx.lifecycle.lifecycleScope
 import com.google.mlkit.vision.common.InputImage
-import com.google.mlkit.vision.face.*
+import com.google.mlkit.vision.segmentation.Segmentation
+import com.google.mlkit.vision.segmentation.Segmenter
+import com.google.mlkit.vision.segmentation.selfie.SelfieSegmenterOptions
 import kotlinx.coroutines.*
 
 class PanelAdmin:DeviceAdminReceiver()
@@ -22,7 +24,8 @@ class PresenceService:LifecycleService() {
     private val app get()=application as PanelApp
     private val power get()=getSystemService(PowerManager::class.java)
     private var camera:ProcessCameraProvider?=null
-    private var detector:FaceDetector?=null
+    private var detector:Segmenter?=null
+    private val person=PersonPresence()
     private val displays get()=getSystemService(DisplayManager::class.java)
     private val rotation get()=displays.getDisplay(Display.DEFAULT_DISPLAY).rotation
     private var analysis:ImageAnalysis?=null
@@ -44,17 +47,17 @@ class PresenceService:LifecycleService() {
     override fun onCreate(){
         super.onCreate()
         val nm=getSystemService(NotificationManager::class.java)
-        nm.createNotificationChannel(NotificationChannel("presence","人在检测",NotificationManager.IMPORTANCE_LOW))
+        nm.createNotificationChannel(NotificationChannel("presence","人体检测",NotificationManager.IMPORTANCE_LOW))
         val pi=PendingIntent.getActivity(this,1,Intent(this,MainActivity::class.java),PendingIntent.FLAG_IMMUTABLE)
         val note=Notification.Builder(this,"presence").setSmallIcon(R.drawable.logo).setContentTitle("拓竹工作台")
-            .setContentText("前摄正在本机检测人脸 · 点击返回工作台").setContentIntent(pi).setOngoing(true).build()
+            .setContentText("前摄正在本机检测人体 · 点击返回工作台").setContentIntent(pi).setOngoing(true).build()
         try {
             startForeground(11,note)
             app.sensorActive=true
             app.backgroundPolicy()
             app.cameraNote.value="正在启动前摄"
-            detector=FaceDetection.getClient(FaceDetectorOptions.Builder()
-                .setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_FAST).setMinFaceSize(0.10f).build())
+            detector=Segmentation.getClient(SelfieSegmenterOptions.Builder()
+                .setDetectorMode(SelfieSegmenterOptions.STREAM_MODE).enableRawSizeMask().build())
             val future=ProcessCameraProvider.getInstance(this)
             val main=ContextCompat.getMainExecutor(this)
             future.addListener({
@@ -76,7 +79,7 @@ class PresenceService:LifecycleService() {
                     if(!app.asleep && keep?.isHeld==true) keep?.release()
                     if(now()-lastOk>10000) {
                         app.cameraNote.value="前摄无画面，联动已暂停"
-                        app.face.value=null; app.black.value=false
+                        app.person.value=null; app.black.value=false
                         timer=PresenceTimer(now())
                     }
                 }
@@ -99,11 +102,15 @@ class PresenceService:LifecycleService() {
         lastTry=now();running=true
         try {
             val input=InputImage.fromMediaImage(image,frame.imageInfo.rotationDegrees)
-            client.process(input).addOnCompleteListener { result ->
+            client.process(input).continueWith(Dispatchers.Default.asExecutor()) { task ->
+                val mask=task.result
+                person.detect(mask.buffer,mask.width,mask.height,now())
+            }.addOnCompleteListener { result ->
                 running=false;frame.close()
                 if(!done && now()-lastTry<5000 && result.isSuccessful && app.config.value.detect){
+                    val found=result.result ?: return@addOnCompleteListener
                     lastOk=now()
-                    presence(result.result.isNotEmpty())
+                    presence(found)
                 }
             }
         }catch(e:Exception){ running=false;frame.close();fail() }
@@ -113,7 +120,7 @@ class PresenceService:LifecycleService() {
     private fun presence(found:Boolean){
         val cfg=app.config.value
         val seen=timer.frame(lastOk,found)
-        app.face.value=seen
+        app.person.value=seen
         app.cameraNote.value=when {
             seen==false || timer.screenDue(lastOk,0L,cfg.screenDelay) -> "无人"
             seen==true -> "有人"
@@ -160,7 +167,7 @@ class PresenceService:LifecycleService() {
         app.sensorActive=false
         app.asleep=false
         app.backgroundPolicy()
-        app.face.value=null
+        app.person.value=null
         app.black.value=false
         super.onDestroy()
     }

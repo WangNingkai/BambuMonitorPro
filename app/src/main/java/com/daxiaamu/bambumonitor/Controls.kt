@@ -44,7 +44,8 @@ import kotlin.math.roundToInt
         else -> link.staleBlock(tick)
     }
     val block=connectionBlock ?: r.manualBlock
-    val axisBlock=connectionBlock ?: r.axisAndNozzleBlock
+    val axisBlock=connectionBlock ?: r.recoveryBlock
+    val changeBlock=connectionBlock ?: r.changeBlock
     var pending by remember{mutableStateOf<Manual?>(null)}
     var picking by remember{mutableStateOf(false)}
     var heater by remember{mutableStateOf<Boolean?>(null)}
@@ -52,7 +53,7 @@ import kotlin.math.roundToInt
     LaunchedEffect(tab,visible,link.online,demo){
         if(tab==5 && visible && link.online && !demo)app.bambu.refreshAxes()
     }
-    LaunchedEffect(visible,link.online,r.state,r.homeBits,r.noAxisFeedback,r.busyAms,r.error){
+    LaunchedEffect(visible,link.online,r.connectionId,r.kind,r.rack,r.state,r.homeBits,r.noAxisFeedback,r.busyAms,r.error){
         pending=null;picking=false;heater=null;unlocked=0
     }
     // A local ::ask reference compares equal across recompositions even when it
@@ -71,9 +72,9 @@ import kotlin.math.roundToInt
     }
     val ask:(Manual)->Unit=remember { { request -> latestAsk.value(request) } }
     var editing by remember(visible,link.online){mutableStateOf<Spool?>(null)}
-    editing?.let{s->StockEditor(app,r,s,demo,block,simulate){editing=null}}
-    if(tab==4)SpoolPage(r,block,demo || link.online,{editing=it}){ask(r.change(it))}
-    else PrinterPage(r,axisBlock,block==null,unlocked>tick,ask,{picking=true},{heater=it})
+    editing?.let{s->StockEditor(app,r,s,demo,connectionBlock ?: r.idleBlock,simulate){editing=null}}
+    if(tab==4)SpoolPage(r,changeBlock,demo || link.online,{editing=it}){ask(r.change(it))}
+    else PrinterPage(r,axisBlock,block==null,changeBlock==null,unlocked>tick,ask,{picking=true},{heater=it})
     if(picking)Sheet("选择 AMS 料槽",{picking=false}){
         val list=r.slots.filter{r.present(it.number)}
         if(list.isEmpty()) Hint("没有识别到可用的 AMS 料槽")
@@ -92,7 +93,7 @@ import kotlin.math.roundToInt
     heater?.let { bed->TemperatureSheet(bed,r,{heater=null}){heater=null;ask(Manual.Heat(bed,it))} }
     pending?.let { action->
         val reason=connectionBlock ?: action.blocked(r)
-        Sheet((if(demo)"演示 · " else "")+action.label,{pending=null}){
+        Sheet((if(demo)"演示 · " else "")+action.labelFor(r.kind),{pending=null}){
             val msg=when(action){
                 Manual.Home -> "喷头和热床将移动。取下成品，清空运动范围，确认热床下方无异物。完成前请勿伸手或继续操作。"
                 is Manual.Move -> if(action.confirmedHome)"打印机未提供分轴状态。请目视确认已完成回零、机器已停稳，成品已取下且运动范围无遮挡。仅执行这一步。" else "确认已取下成品，喷头和热床周围无遮挡。执行本次移动后，30 秒内点按方向键会直接移动。"
@@ -102,10 +103,14 @@ import kotlin.math.roundToInt
                 is Manual.Heat -> if(action.target==0)"将目标温度设为 0°C，降温需要时间。" else if(r.printing)"打印中调整热床可能影响附着力，后续切片指令可能覆盖设定。" else "请确认温度适合耗材及打印板。加热期间请在场看护，用完请停止加热。"
             }
             val prompt=when{
+                action is Manual.Change && r.rack!=null ->
+                    "打印机会加热并移动。请清空运动范围，按机身提示手动送入或抽出耗材。"
+                r.stopped && action is Manual.Change && action.to==255 ->
+                    "确认打印机已停稳、料路通畅，退回 ${slotName(action.from?:255)}。打印机会加热并移动，请清空运动范围，远离喷头和热床。"
                 r.failedUnload && action is Manual.Move -> "AMS 退料失败。确认已停稳、已回零，打印件已取下，料路无牵拉，运动范围无遮挡。仅移动这一步。"
                 r.failedUnload && action===Manual.Home -> "AMS 退料失败。确认已停稳、料路无牵拉后再回零。"+msg
                 r.failedUnload -> "AMS 退料失败。请确认机器已停稳，手已远离喷嘴。"+msg
-                r.state=="FAILED" -> "请确认打印机已停稳。"+msg
+                r.stopped -> "请确认打印机已停稳。"+msg
                 else -> msg
             }
             Txt(reason ?: prompt,18,if(reason==null)Muted else Amber,lines=6)
@@ -124,10 +129,10 @@ import kotlin.math.roundToInt
 }
 
 @Composable private fun TemperatureSheet(bed:Boolean,r:Report,close:()->Unit,apply:(Int)->Unit){
-    val range=if(bed)30..100 else 170..280
-    val presets=if(bed)listOf(40,55,60,65,90) else listOf(200,220,240,260)
+    val range=if(bed)30..(r.kind?.bedLimit ?: 100) else 170..280
+    val presets=if(bed)listOf(40,55,60,65,minOf(90,range.last)) else listOf(200,220,240,260)
     val current=if(bed)r.bedTarget else r.nozzleTarget
-    var value by remember{mutableIntStateOf(current?.takeIf{it in range}?:presets[1])}
+    var value by remember(bed,r.kind){mutableIntStateOf(current?.takeIf{it in range}?:presets[1])}
     Sheet(if(bed)"热床目标温度" else "喷嘴目标温度",close){
         Row(verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(8.dp)){
             for(step in listOf(5,1))Key("−$step",Modifier.weight(1f).height(50.dp)){value=(value-step).coerceIn(range)}
@@ -163,7 +168,8 @@ import kotlin.math.roundToInt
         Txt(label,19,color,true)
     }
 }
-@Composable private fun PrinterPage(r:Report,block:String?,canFeed:Boolean,unlocked:Boolean,ask:(Manual)->Unit,pick:()->Unit,heat:(Boolean)->Unit){
+@Composable private fun PrinterPage(r:Report,block:String?,canFeed:Boolean,canChange:Boolean,unlocked:Boolean,
+    ask:(Manual)->Unit,pick:()->Unit,heat:(Boolean)->Unit){
     var step by remember{mutableIntStateOf(10)}
     var length by remember{mutableIntStateOf(5)}
     val can=block==null
@@ -206,13 +212,15 @@ import kotlin.math.roundToInt
                         yRow(-1)
                     }
                     Column(Modifier.weight(1.07f).fillMaxHeight(),verticalArrangement=Arrangement.spacedBy(7.dp)){
-                        listOf(-1,1).forEach { dir->
+                        listOf(true,false).forEach { up->
+                            val z=(r.kind ?: PrinterKind.P1S).zStep(up,step)
+                            val label=if(r.kind?.aSeries==true) (if(up)"头升" else "头降") else (if(up)"床升" else "床降")
                             Column(Modifier.weight(1f).fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(Blue.copy(.13f))
-                                .clickable(enabled=can){ask(Manual.Move('Z',dir*step))},horizontalAlignment=Alignment.CenterHorizontally,
+                                .clickable(enabled=can){ask(Manual.Move('Z',z))},horizontalAlignment=Alignment.CenterHorizontally,
                                 verticalArrangement=Arrangement.Center){
-                                Glyph(if(dir<0)Icons.Rounded.ArrowUpward else Icons.Rounded.ArrowDownward,if(can)Blue else Muted,24)
-                                Txt(if(dir<0)"床升" else "床降",18,if(can)White else Muted,true)
-                                Txt(if(dir<0)"Z−" else "Z+",15,if(can)Blue else Muted,true)
+                                Glyph(if(up)Icons.Rounded.ArrowUpward else Icons.Rounded.ArrowDownward,if(can)Blue else Muted,24)
+                                Txt(label,18,if(can)White else Muted,true)
+                                Txt(if(z<0)"Z−" else "Z+",15,if(can)Blue else Muted,true)
                             }
                         }
                     }
@@ -265,8 +273,8 @@ import kotlin.math.roundToInt
                             if(big)21 else 17,Muted,true)
                     }
                     Row(Modifier.weight(1f),horizontalArrangement=Arrangement.spacedBy(7.dp)){
-                        Key("进料",Modifier.weight(1f).fillMaxHeight(),Icons.Rounded.Login,Mint,canFeed,pick)
-                        Key("退料",Modifier.weight(1f).fillMaxHeight(),Icons.Rounded.Logout,White,canFeed && r.tray in 0..15){ask(r.change(255))}
+                        Key("进料",Modifier.weight(1f).fillMaxHeight(),Icons.Rounded.Login,Mint,canChange,pick)
+                        Key("退料",Modifier.weight(1f).fillMaxHeight(),Icons.Rounded.Logout,White,canChange && r.tray?.hasTrayAddress()==true){ask(r.change(255))}
                     }
                 }
             }
@@ -284,7 +292,7 @@ import kotlin.math.roundToInt
     }
 }
 @Composable internal fun FanSheet(r:Report,demo:Boolean,link:Link,app:PanelApp,close:()->Unit,run:(Manual)->Unit){
-    var selected by remember{mutableIntStateOf(0)}
+    var selected by remember(r.kind){mutableIntStateOf(0)}
     var draft by remember(selected){mutableStateOf<Int?>(null)}
     fun displayed(index:Int)=if(demo)r.fans[index] else link.shownFan(index)
     val waiting=!demo && selected in link.fanRequests
@@ -300,7 +308,7 @@ import kotlin.math.roundToInt
     }
     Sheet("风扇控制",close){
         Row(horizontalArrangement=Arrangement.spacedBy(8.dp)){
-            listOf("部件冷却","辅助散热","机箱排风").forEachIndexed{i,name->
+            listOf("部件冷却","辅助散热","机箱排风").take(r.kind?.fanCount ?: 3).forEachIndexed{i,name->
                 val tint=if(i==selected)Blue else Muted
                 Column(Modifier.weight(1f).clip(RoundedCornerShape(14.dp))
                     .background(if(i==selected)Blue.copy(.17f) else Line)

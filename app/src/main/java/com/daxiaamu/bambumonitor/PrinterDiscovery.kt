@@ -19,10 +19,12 @@ import javax.net.ssl.SSLSocket
 import javax.net.ssl.X509TrustManager
 
 data class FoundPrinter(val ip:String,val sn:String,val label:String,val model:String="") {
-    val compatible get() = model=="C12" || model=="P1S" || (model.isBlank() && sn.startsWith("01P"))
-    val modelName get() = when {
-        compatible -> "P1S"
-        model=="N11" -> "P3C"
+    internal val kind get()=PrinterKind.advertised(model,sn)
+    val compatible get() = privateIp(ip) && (sn.isBlank() || sn.matches(Regex("[A-Za-z0-9]{8,24}")))
+    val modelName get() = kind?.title ?: when {
+        model.equals("N11",true) -> "P3C"
+        model.equals("N10",true) -> "H3C"
+        model.isBlank() -> Rack.forSerial(sn)?.model ?: "其他机型"
         model=="C11" -> "P1P"
         model=="N7" -> "P2S"
         else -> model.ifBlank { "其他机型" }
