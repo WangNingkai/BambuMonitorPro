@@ -1,0 +1,23 @@
+{
+  "changelog": "## 更新内容\n\n- 新增米家温湿度计读取。在「智能」中按型号自动匹配，可批量预览，添加后在首页和「智能」页显示温度、相对湿度。每分钟查询一次米家云端，支持手动刷新。温湿度计仅用于显示，自动化可在米家中设置。\n- 新增一键重打。点首页任务名，核对原切片、打印盘和料槽，清理打印板后点「一键重打」。无法唯一匹配原文件时可手动选文件。\n- 增加 P3C、H3C、A1 和 A1 mini 的设备外观。P3C 和 H3C 按前后两排显示七槽和九槽耗材，区分空槽和余量未知的料槽。\n- 首页和文件页的 3D 预览改用 Filament 渲染，保留切片路径和直壁细节，支持旋转、缩放和分层显示打印进度。\n- 前摄唤醒由人脸检测改为人体检测，改善近距离使用时的识别。\n- 调整存储卡读取和手动控制的兼容性。任务停止、机器停稳且没有活动故障后，可操作进退料、挤出、回抽、温度和风扇。实际可用功能取决于机型、固件和设备状态。\n- 修复检查更新时部分备用源无法访问的问题。\n\n[更新日志与截图](https://github.com/daxiaamu/BambuMonitorPro/blob/v1.4.57/docs/v1.4.57/README.md)\n",
+  "channel": "stable",
+  "maxForcedVersionCode": 0,
+  "policyRevision": 65000,
+  "publishedAt": "2026-12-20T12:14:05Z",
+  "schemaVersion": 1,
+  "sha256": "b161c7da50fe411858553eb778267c05503d16669379bde14c24a95eff203468",
+  "size": 44529812,
+  "urls": [
+    "https://ghp.keleyaa.com/https://github.com/daxiaamu/BambuMonitorPro/releases/download/v1.4.57/BambuMonitorPro-1.4.57.apk",
+    "https://v6.gh-proxy.org/https://github.com/daxiaamu/BambuMonitorPro/releases/download/v1.4.57/BambuMonitorPro-1.4.57.apk",
+    "https://gh.3w.pm/https://github.com/daxiaamu/BambuMonitorPro/releases/download/v1.4.57/BambuMonitorPro-1.4.57.apk",
+    "https://gh.monlor.com/https://github.com/daxiaamu/BambuMonitorPro/releases/download/v1.4.57/BambuMonitorPro-1.4.57.apk",
+    "https://gh-proxy.org/https://github.com/daxiaamu/BambuMonitorPro/releases/download/v1.4.57/BambuMonitorPro-1.4.57.apk",
+    "https://gh-proxy.com/https://github.com/daxiaamu/BambuMonitorPro/releases/download/v1.4.57/BambuMonitorPro-1.4.57.apk",
+    "https://v6.gh-proxy.com/https://github.com/daxiaamu/BambuMonitorPro/releases/download/v1.4.57/BambuMonitorPro-1.4.57.apk",
+    "https://ghproxy.vip/https://github.com/daxiaamu/BambuMonitorPro/releases/download/v1.4.57/BambuMonitorPro-1.4.57.apk",
+    "https://github.com/daxiaamu/BambuMonitorPro/releases/download/v1.4.57/BambuMonitorPro-1.4.57.apk"
+  ],
+  "versionCode": 65,
+  "versionName": "1.4.57"
+}
