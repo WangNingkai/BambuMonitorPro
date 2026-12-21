@@ -8,8 +8,8 @@ android {
         applicationId 'com.daxiaamu.bambumonitor'
         minSdk 26
         targetSdk 35
-        versionCode 65
-        versionName "1.4.57"
+        versionCode 69
+        versionName "1.4.61"
     }
     if (project.hasProperty('landscape')) {
         sourceSets.test.kotlin.srcDir 'src/landscape'
@@ -22,6 +22,13 @@ android {
         }
     }
     buildFeatures { compose true; buildConfig true }
+    buildTypes {
+        release {
+            minifyEnabled true
+            shrinkResources true
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+        }
+    }
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17
         targetCompatibility JavaVersion.VERSION_17
@@ -61,12 +68,13 @@ if (project.hasProperty('landscape')) {
     runners.checkPanel += 'LandscapeTest'
     runners.checkCompact = ['CompactTest']
     runners.checkOnePlus = ['OnePlusTest']
+    runners.checkFindX9 = ['FindX9Test']
     runners.checkUpdatePanel = ['UpdatePanelTest']
     runners.checkTablet = ['TabletTest']
 }
 runners.each { taskName, suites ->
 tasks.register(taskName, Exec) {
-    if (taskName == 'checkPanel' && project.hasProperty('landscape')) dependsOn('checkCompact','checkTablet','checkOnePlus','checkUpdatePanel')
+    if (taskName == 'checkPanel' && project.hasProperty('landscape')) dependsOn('checkCompact','checkTablet','checkOnePlus','checkFindX9','checkUpdatePanel')
     def unit = tasks.named('testDebugUnitTest').get()
     dependsOn unit.classpath, unit.testClassesDirs
     def argsFile = layout.buildDirectory.file("${taskName}-junit.args").get().asFile

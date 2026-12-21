@@ -4,6 +4,8 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.os.Looper
 import android.view.View
+import android.view.MotionEvent
+import android.os.SystemClock
 import androidx.compose.ui.platform.ViewRootForTest
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsNode
@@ -50,6 +52,14 @@ class OnePlusTest {
     @Test fun phonePanel()=render(2297,1080,"8t-")
 }
 
+// Find X9 Pro at 480 dpi with the 120px cutout inset excluded.
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk=[36],qualifiers="zh-rCN-w745dp-h360dp-land-xxhdpi")
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
+class FindX9Test {
+    @Test fun jobPanel()=render(2234,1080,"x9-")
+}
+
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk=[36],qualifiers="zh-rCN-w766dp-h360dp-land-xxhdpi")
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
@@ -88,6 +98,7 @@ private fun render(w:Int,h:Int,prefix:String) {
             }
             prefs.edit().putString("stable",exampleUpdate()).commit()
         }
+        if(prefix=="x9-")app.getSharedPreferences("monitor_page",0).edit().putString("last","PRINTER").commit()
         val controller=Robolectric.buildActivity(MainActivity::class.java).setup()
         val activity=controller.get()
         val view=activity.window.decorView
@@ -244,10 +255,56 @@ private fun render(w:Int,h:Int,prefix:String) {
         click("首页")
         frame("home-climate")
         check(hasText("23.5°C   42%"))
+        fun shortcut(label:String)=nodes(root.semanticsOwner.rootSemanticsNode).first{
+            it.config.getOrNull(SemanticsProperties.Text)?.any{s->s.text==label}==true &&
+                it.config.contains(SemanticsActions.OnClick)
+        }.boundsInRoot
+        val first=shortcut("打印间")
+        val second=shortcut("干燥箱")
+        val third=shortcut("工作灯")
+        val fourth=shortcut("排风扇")
+        check(first.right<second.left && second.right<third.left && third.right<fourth.left &&
+            first.width==second.width && first.width==third.width &&
+            fourth.width/first.width in .08f.. .32f){"$prefix $first $second $third $fourth"}
+        val reading=nodes(root.semanticsOwner.unmergedRootSemanticsNode).first{
+            it.config.getOrNull(SemanticsProperties.Text)?.any{s->s.text=="23.5°C   42%"}==true
+        }
+        val measured=mutableListOf<androidx.compose.ui.text.TextLayoutResult>()
+        check(reading.config[SemanticsActions.GetTextLayoutResult].action!!.invoke(measured))
+        check(!measured.single().hasVisualOverflow && measured.single().size.width<=reading.boundsInRoot.width+1f){
+            "$prefix clipped temperature or humidity"
+        }
         click("智能")
         frame("climate")
         check(hasText("23.5°C") && hasText("42%") && hasText("打印间"))
         check(!hasText("联动") && !hasText("温湿度联动"))
+        if(prefix=="x9-"){
+            val rack=Rack.P3C
+            val spools=listOf("EE733B","212633","F1F1EC","323438","F1F1EC").mapIndexed{i,color->
+                Spool(rack.base+i,"PLA",color,70)
+            }
+            val job=sample.copy(name="螺纹口转接",kind=null,rack=rack,slots=spools,tray=rack.base,
+                progress=0,left=189,layer=0,layers=178,nozzle=193.0,bed=53.0,chamberTemp=26.0)
+            app.config.value=app.config.value.copy(printer=Printer("192.168.1.2","331000000000","testtest"))
+            app.bambu.status.value=Link(job,online=true,at=now())
+            click("首页");frame("p3c")
+            checkPage("设备外观")
+            check(hasText("P3C") && hasText(job.name) && hasText("3h 9m") && hasText("0 / 178"))
+            val controls=nodes(root.semanticsOwner.rootSemanticsNode)
+            val density=activity.resources.displayMetrics.density
+            val track=controls.single{it.config.contains(SemanticsProperties.ProgressBarRangeInfo)}
+            check(kotlin.math.abs(track.boundsInRoot.height-3*density)<1f)
+            for(action in listOf("暂停","停止","标准","下一画面","上一画面","放大画面","腔灯")){
+                val box=controls.single{it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains(action)==true}.boundsInRoot
+                check(box.width>=48*density && box.height>=48*density){"$action $box"}
+            }
+            app.bambu.status.value=Link(job.copy(progress=68,layer=121,left=60,nozzle=220.0,bed=55.0),online=true,at=now())
+            frame("running")
+            check(hasText("68%") && hasText("121 / 178"))
+            app.config.value=original
+            controller.pause().stop().destroy()
+            return
+        }
         click("首页")
         activity.app.config.value=original
         activity.app.readings.value=emptyMap()
@@ -286,6 +343,41 @@ private fun render(w:Int,h:Int,prefix:String) {
             })
         }
         click("查看演示");waitModel();val homeFrame=frame("demo");checkRail("首页");checkPage("3D 模拟")
+        if(prefix=="8t-"){
+            click("智能");frame("sort-start")
+            val lamp=shortcut("工作灯").center
+            val fan=shortcut("排风扇").center
+            val meter=shortcut("打印间").center
+            fun drag(cancel:Boolean){
+                val start=SystemClock.uptimeMillis()
+                fun touch(action:Int,at:androidx.compose.ui.geometry.Offset){
+                    val event=MotionEvent.obtain(start,SystemClock.uptimeMillis(),action,at.x,at.y,0)
+                    event.source=android.view.InputDevice.SOURCE_TOUCHSCREEN
+                    (root as View).dispatchTouchEvent(event)
+                    event.recycle()
+                }
+                touch(MotionEvent.ACTION_DOWN,lamp)
+                // Allow Compose's timeout and Robolectric's looper to advance together.
+                repeat(9){
+                    shadowOf(Looper.getMainLooper()).idleFor(100,TimeUnit.MILLISECONDS)
+                    Thread.sleep(100)
+                }
+                touch(MotionEvent.ACTION_MOVE,fan)
+                shadowOf(Looper.getMainLooper()).idleFor(300,TimeUnit.MILLISECONDS)
+                touch(MotionEvent.ACTION_MOVE,meter)
+                frame("sort-drag")
+                touch(if(cancel)MotionEvent.ACTION_CANCEL else MotionEvent.ACTION_UP,meter)
+                frame(if(cancel)"sort-cancel" else "sort-done")
+            }
+            drag(true)
+            check(shortcut("工作灯").center==lamp)
+            drag(false)
+            check(shortcut("排风扇").center==lamp && shortcut("打印间").center==fan && shortcut("工作灯").center==meter)
+            check(hasText("已开") && hasText("已关"))
+            click("首页");frame("sort-home")
+            check(shortcut("排风扇").left<shortcut("打印间").left && shortcut("打印间").left<shortcut("工作灯").left)
+            check(shortcut("工作灯").width==shortcut("打印间").width)
+        }
         val density=activity.resources.displayMetrics.density
         val speeds=mapOf("静音" to "50%","标准" to "100%","运动" to "124%","狂暴" to "166%")
         fun checkSpeedButton(current:String,enabled:Boolean=true){
@@ -607,8 +699,7 @@ private fun render(w:Int,h:Int,prefix:String) {
                 val b=bounds("打印耗时")
                 check(kotlin.math.abs(a.top-b.top)<density)
                 check(kotlin.math.abs(b.center.x-a.center.x-bar.width/2)<density){"$a $b $bar"}
-                // Use the visible 10dp track, excluding the enlarged semantics hit area.
-                val halfTrack=5*density
+                val halfTrack=bar.height/2
                 val percent=bounds("100%")
                 check(bar.center.y-halfTrack>=percent.bottom && bar.center.y+halfTrack<a.top && b.right<bar.right){
                     "$percent $bar $a $b"

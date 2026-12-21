@@ -21,6 +21,7 @@ import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
@@ -154,7 +155,7 @@ internal const val FULL_PRINTER=7
     var fans by remember(tab,demo){mutableStateOf(false)}
     LaunchedEffect(foreground,black){if(!foreground || black)fans=false}
     if(fans)FanSheet(report,demo,link,app,{fans=false},operate)
-    val mockSwitches=remember(demo){mutableStateMapOf("工作灯" to true,"排风扇" to false)}
+    val mockDevices=remember(demo){DemoDevices()}
     var sent by remember(cfg.printer,demo){mutableStateOf<SentModel?>(null)}
     LaunchedEffect(sent){if(sent!=null){delay(120000);sent=null}}
     val model=rememberHomeModel(app,cfg.printer,report,demo,online,
@@ -173,14 +174,12 @@ internal const val FULL_PRINTER=7
                 if(tab!=FILE_BROWSER)header {}
                 key(tab,demo) {
                     when(tab){
-                        0-> Dashboard(app,report,lamp,online,link.message,demo,mockSwitches,page,selectPage,send,go,
+                        0-> Dashboard(app,report,lamp,online,link.message,demo,mockDevices,page,selectPage,send,go,
                             {go(2);adding=!demo && cfg.devices.isEmpty()},{plan->
                                 sent=null
                                 if(demo)mock=sample.copy(name=plan.item.name,progress=0,layer=1,plateIndex=plan.plate.number)
                             }){mock=sample;demo=true}
-                        2-> if(demo) Column(Modifier.padding(12.dp)){
-                            DeviceStrip(app,true,mockSwitches,110.dp){}
-                        } else DevicesPage(app,adding){adding=it}
+                        2-> if(demo)DemoDeviceGrid(mockDevices) else DevicesPage(app,adding){adding=it}
                         3-> {
                             val detail=updateDetail
                             if(detail==null)SettingsPage(activity,{updateDetail=it}){tab=0}
@@ -234,35 +233,38 @@ private val printSpeeds=listOf("静音" to "50%","标准" to "100%","运动" to 
     }
 }
 
+@Composable internal fun panelHairline()=with(LocalDensity.current){1.toDp()}
+
 @Composable fun PrintControls(r:Report,send:(String,String)->Unit){
     var stop by remember{mutableStateOf(false)}
     var speed by remember(r.state){mutableStateOf(false)}
-    BoxWithConstraints(Modifier.fillMaxWidth(),contentAlignment=Alignment.Center){
-        val gap=if(maxWidth<224.dp)6.dp else 10.dp
-        val speedWidth=(maxWidth-96.dp-gap*2).coerceIn(68.dp,100.dp)
-        val iconWidth=((maxWidth-speedWidth-gap*2)/2).coerceIn(48.dp,68.dp)
+    Column(Modifier.fillMaxWidth()){
         val paused=r.state=="PAUSE"
-        @Composable fun control(label:String,icon:ImageVector,tint:Color,bg:Color,enabled:Boolean,action:()->Unit){
-            IconButton(onClick=action,enabled=enabled,modifier=Modifier.height(48.dp).width(iconWidth)
-                .background(if(enabled)bg else Line.copy(.45f),RoundedCornerShape(15.dp))){
-                Glyph(icon,if(enabled)tint else Muted,29,label)
+        @Composable fun RowScope.control(label:String,icon:ImageVector,tint:Color,enabled:Boolean,action:()->Unit){
+            Box(Modifier.weight(1f).fillMaxHeight().clip(RoundedCornerShape(10.dp))
+                .clickable(enabled=enabled,role=Role.Button,onClick=action),contentAlignment=Alignment.Center){
+                Glyph(icon,if(enabled)tint else Muted.copy(.55f),23,label)
             }
         }
-        Row(horizontalArrangement=Arrangement.spacedBy(gap)){
+        val stroke=panelHairline()
+        val separator=Muted.copy(.4f)
+        HorizontalDivider(thickness=stroke,color=separator)
+        Row(Modifier.fillMaxWidth().height(52.dp),verticalAlignment=Alignment.CenterVertically){
             val running=r.state=="RUNNING"
             control(if(paused)"继续" else "暂停",if(paused)Icons.Rounded.PlayArrow else Icons.Rounded.Pause,
-                BG,Mint,paused || running){send(if(paused)"resume" else "pause","")}
-            control("停止",Icons.Rounded.Stop,Red,Red.copy(.14f),r.printing){stop=true}
+                if(paused)Mint else White,paused || running){send(if(paused)"resume" else "pause","")}
+            VerticalDivider(Modifier.height(20.dp),thickness=stroke,color=separator)
+            control("停止",Icons.Rounded.Stop,Red,r.printing){stop=true}
+            VerticalDivider(Modifier.height(20.dp),thickness=stroke,color=separator)
             val level=printSpeeds.getOrNull((r.speed?:0)-1)
             val tint=if(running)White else Muted
-            Row(Modifier.width(speedWidth).height(48.dp).clip(RoundedCornerShape(15.dp))
-                .background(if(running)Line else Line.copy(.45f))
+            Row(Modifier.weight(1.25f).fillMaxHeight().clip(RoundedCornerShape(10.dp))
                 .clickable(enabled=running,role=Role.Button){speed=true},
                 horizontalArrangement=Arrangement.spacedBy(4.dp,Alignment.CenterHorizontally),
                 verticalAlignment=Alignment.CenterVertically){
-                Glyph(Icons.Rounded.Speed,tint,if(speedWidth>=90.dp)24 else 19,level?.first?:"打印速度")
-                BasicText(level?.second?:"–%",maxLines=1,style=TextStyle(color=tint,fontWeight=FontWeight.Bold),
-                    autoSize=TextAutoSize.StepBased(minFontSize=14.sp,maxFontSize=19.sp))
+                Glyph(Icons.Rounded.Speed,tint,18,level?.first?:"打印速度")
+                BasicText(level?.second?:"–%",maxLines=1,style=TextStyle(color=tint,fontWeight=FontWeight.Normal),
+                    autoSize=TextAutoSize.StepBased(minFontSize=12.sp,maxFontSize=15.sp))
             }
         }
     }

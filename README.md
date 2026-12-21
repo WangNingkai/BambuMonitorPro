@@ -8,20 +8,24 @@ BambuMonitorPro 是用于拓竹打印机的 Android 横屏控制面板。通过�
 
 支持 Android 8.0 及以上版本，适用于横放的手机和平板。基础功能无需 Root、Xposed 或 Home Assistant。本项目由社区开发，与拓竹、小米无官方关联。
 
-[下载 APK](https://github.com/daxiaamu/BambuMonitorPro/releases/latest) · [抖音演示](https://www.douyin.com/video/7720439311929974500) · [更新日志](docs/v1.4.57/README.md) · [界面截图](#界面截图) · [所有版本](https://github.com/daxiaamu/BambuMonitorPro/releases) · [自行构建](#构建与测试)
+[下载 APK](https://github.com/daxiaamu/BambuMonitorPro/releases/latest) · [抖音演示](https://www.douyin.com/video/7720439311929974500) · [更新日志](docs/v1.4.61/README.md) · [界面截图](#界面截图) · [所有版本](https://github.com/daxiaamu/BambuMonitorPro/releases) · [自行构建](#构建与测试)
 
 <p align="center">
   <a href="https://www.douyin.com/video/7720439311929974500"><img src="preview/landscape/douyin-cover.jpg" width="20%" alt="拓竹工作台抖音演示"></a>
   <a href="docs/v1.4.24/01-home.gif"><img src="docs/v1.4.24/01-home.gif" width="76%" alt="点击首页右箭头，依次从 P1S 外观切换到 3D 打印进度、机内实况，再回到设备外观"></a>
 </p>
 
-[首页截图](preview/landscape/8t-demo.png) · [操作视频](https://www.douyin.com/user/self?modal_id=7720439311929974500)
+[首页截图](docs/v1.4.61/home.png) · [操作视频](https://www.douyin.com/user/self?modal_id=7720439311929974500)
 
 首页右侧可切换设备外观、3D 模型和机内实况。动图中的绿色圆圈标记点击位置。任务数据来自演示模式，机内画面拍摄于 P1S 打印结束后。
 
 ## 界面截图
 
 以下截图使用横屏测试数据。
+
+![v1.4.61 横屏首页](docs/v1.4.61/home.png)
+
+首页右下角按「智能」页的顺序显示设备。常见手机横屏下可完整显示三张卡片，右侧露出下一张时可向左滑动。[查看拖动排序示例](docs/v1.4.61/README.md#智能设备排序)
 
 | 米家温湿度计 | 一键重打 |
 | --- | --- |
@@ -82,7 +86,7 @@ BambuMonitorPro 是用于拓竹打印机的 Android 横屏控制面板。通过�
 
 ### 智能设备
 
-在「智能」页点标题旁的「＋ 添加」。设备列表为空时，也可点「添加设备」。列表可上下滚动，长名称和说明可左右滚动。
+在「智能」页点标题旁的「＋ 添加」。设备列表为空时，也可点「添加设备」。长按卡片拖动排序，松手后自动保存，首页按相同顺序显示。列表可上下滚动，长名称和说明可左右滚动。
 
 首页右下角的设备区支持横向滚动。点温湿度计卡片进入「智能」页，点开关类设备卡片切换开关。面板先显示目标状态，收到设备回报后恢复点按。读取失败时，可在「智能」页刷新。
 
@@ -259,7 +263,9 @@ Android 11 及以上在工作台「设置」右栏操作。手机与电脑连接
 
 如只需本地试用，可执行 `./gradlew :app:assembleDebug`（Windows 使用 `.\gradlew.bat :app:assembleDebug`），安装 `app/build/outputs/apk/debug/app-debug.apk`。应用包名为 `com.daxiaamu.bambumonitor`。
 
-横屏测试会下载 Robolectric 测试镜像，预览图输出到 `app/build/preview`。`release.ps1` 会在项目根目录生成签名 APK。首次运行会创建本地签名，请妥善备份 `.private` 目录，勿公开。覆盖升级需使用相同签名，自行构建的 APK 无法直接覆盖使用其他签名的版本。Android 测试框架无法替代实际硬件联调。
+正式版默认使用 R8 压缩、优化和混淆代码，并裁剪未使用的资源。调试版保留原始类名。`release.ps1` 会核对 APK 与 R8 映射文件的标识，在项目根目录生成签名 APK，并将映射保存到 `.private/mappings/<版本号>/<APK SHA-256>/mapping.txt`，供还原崩溃堆栈使用。
+
+横屏测试会下载 Robolectric 测试镜像，预览图输出到 `app/build/preview`。首次运行签名脚本会创建本地签名，请妥善备份 `.private` 目录，勿公开。覆盖升级需使用相同签名，自行构建的 APK 无法直接覆盖使用其他签名的版本。Android 测试框架无法替代实际硬件联调。
 
 ## 接口参考
 

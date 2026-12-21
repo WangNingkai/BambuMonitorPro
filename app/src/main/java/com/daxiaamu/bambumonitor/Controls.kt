@@ -11,18 +11,24 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.*
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.unit.*
 import kotlinx.coroutines.delay
 import kotlin.math.roundToInt
 
-@Composable internal fun ChamberSwitch(lamp:Reading,online:Boolean,send:(String,String)->Unit,mod:Modifier=Modifier){
+@Composable internal fun ChamberSwitch(lamp:Reading,online:Boolean,send:(String,String)->Unit,mod:Modifier=Modifier,
+                                      overlay:Boolean=false,compact:Boolean=false){
     val can=online && lamp.canToggle
     val on=lamp.displayed==true
-    Row(mod.height(46.dp).toggleable(value=on,enabled=can,role=Role.Switch){
+    // Size the painted pill separately from the touch target on the camera.
+    val pill=if(overlay)Modifier.graphicsLayer{
+        if(compact){scaleX=.84f;scaleY=.84f}
+    }.background(BG.copy(.88f),CircleShape).padding(horizontal=9.dp) else Modifier
+    Row(mod.height(if(overlay)48.dp else 46.dp).toggleable(value=on,enabled=can,role=Role.Switch){
         send("ledctrl",if(it)"on" else "off")
-    }.semantics{contentDescription="腔灯"},verticalAlignment=Alignment.CenterVertically,
+    }.semantics{contentDescription="腔灯"}.then(pill),verticalAlignment=Alignment.CenterVertically,
         horizontalArrangement=Arrangement.spacedBy(6.dp)){
         Glyph(Icons.Rounded.Lightbulb,if(on)Amber else Muted,25)
         // The row owns input. Keep the thumb and track colors steady while awaiting feedback.

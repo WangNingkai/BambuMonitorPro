@@ -5,9 +5,6 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.*
-import androidx.compose.foundation.lazy.grid.GridCells
-import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.shape.*
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.*
@@ -180,12 +177,11 @@ internal fun icon(d:Device)=when {
             }
         }
     }else{
-        LazyVerticalGrid(columns=GridCells.Adaptive(295.dp),modifier=Modifier.fillMaxSize(),
-            contentPadding=PaddingValues(start=12.dp,end=12.dp,bottom=12.dp,top=4.dp),
-            horizontalArrangement=Arrangement.spacedBy(12.dp),verticalArrangement=Arrangement.spacedBy(12.dp)){
-            items(cfg.devices,key={it.key}){d->
-                DeviceTile(d,readings[d.key]?:Reading(),cfg.detect,link,{edit=d}){app.sync(d,it)}
-            }
+        DeviceGrid(cfg.devices,{ordered->
+            val current=app.config.value
+            if(current.devices==cfg.devices)app.save(current.copy(devices=ordered))
+        }){d->
+            DeviceTile(d,readings[d.key]?:Reading(),cfg.detect,link,{edit=d}){app.sync(d,it)}
         }
     }
     if(adding && route==null && remove==null && edit==null)Sheet("添加设备",{setAdding(false)}){

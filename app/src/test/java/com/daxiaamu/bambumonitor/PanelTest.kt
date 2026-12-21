@@ -8,6 +8,16 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
 class PanelTest {
+    @Test fun deviceOrderSurvivesReloadWithDuplicateNamesAndMixedRoutes(){
+        val devices=listOf(Device(name="灯",route=Route.HA,id="light.1",rule=Rule.PERSON),
+            Device(name="灯",route=Route.LAN,id="local"),
+            Device(name="打印间",route=Route.MI,model="xiaomi.sensor_ht.mini",id="meter"),
+            Device(name="风扇",route=Route.MI,rule=Rule.AMS,id="fan",materials="ABS"))
+        val moved=devices.moving(0,3).moving(1,0)
+        val reload=Config.decode(Config(devices=moved).encode())
+        assertEquals(listOf(devices[2],devices[1],devices[3],devices[0]),reload.devices)
+        assertEquals("light.1",devices.first().id)
+    }
     @Test fun meterSpecsSurviveConfigAndCannotToggle(){
         assertEquals(104,hygrometers.size)
         val d=Device(route=Route.MI,id="test",model="xiaomi.sensor_ht.3prog",rule=Rule.PERSON)

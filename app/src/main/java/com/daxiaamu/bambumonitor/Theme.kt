@@ -64,12 +64,12 @@ val PanelColors=darkColorScheme(primary=Mint,onPrimary=BG,surface=SurfaceColor,b
     }
 }
 @Composable fun Action(text:String,icon:ImageVector,modifier:Modifier=Modifier,color:Color=Mint,
-                       enabled:Boolean=true,filled:Boolean=false,click:()->Unit){
+                       enabled:Boolean=true,filled:Boolean=false,compact:Boolean=false,click:()->Unit){
     val tint=if(!enabled) Muted.copy(alpha=.6f) else if(filled) BG else color
     Row(modifier.heightIn(min=52.dp).clip(RoundedCornerShape(13.dp))
         .background(if(!enabled) Line else if(filled) color else color.copy(alpha=.12f))
         .clickable(enabled=enabled,onClick=click).padding(horizontal=6.dp,vertical=10.dp),
         verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(6.dp,Alignment.CenterHorizontally)){
-        Glyph(icon,tint,23);Txt(text,18,tint,true)
+        Glyph(icon,tint,if(compact)19 else 23);Txt(text,if(compact)15 else 18,tint,true)
     }
 }
