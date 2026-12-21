@@ -1,0 +1,25 @@
+{
+  "changelog": "## 更新内容\n\n- 调整横屏首页的字号、字重和间距。打印进度条高度减半，暂停、停止和打印速度使用细线分隔，保留原有点击范围。\n- 首页智能设备区在常见手机横屏下可完整显示三张卡片。设备超过三台时露出第四张的一部分，向左滑动可查看更多。可用宽度不足时会减少同屏卡片数量。\n- 「智能」页支持长按卡片拖动排序，松手后自动保存，首页按相同顺序显示。\n- 正式版启用 R8 代码压缩、优化、混淆和资源裁剪。\n\n[更新日志与截图](https://github.com/daxiaamu/BambuMonitorPro/blob/v1.4.61/docs/v1.4.61/README.md)\n",
+  "channel": "stable",
+  "maxForcedVersionCode": 0,
+  "policyRevision": 69000,
+  "publishedAt": "2026-12-21T01:27:07Z",
+  "schemaVersion": 1,
+  "sha256": "e1a3742d766ef0944bc9f7762309282e9bed36f5f9999b56f22e5f906bf0bc00",
+  "size": 31009532,
+  "urls": [
+    "https://v6.gh-proxy.org/https://github.com/daxiaamu/BambuMonitorPro/releases/download/v1.4.61/BambuMonitorPro-1.4.61.apk",
+    "https://ghp.keleyaa.com/https://github.com/daxiaamu/BambuMonitorPro/releases/download/v1.4.61/BambuMonitorPro-1.4.61.apk",
+    "https://gh.ddlc.top/https://github.com/daxiaamu/BambuMonitorPro/releases/download/v1.4.61/BambuMonitorPro-1.4.61.apk",
+    "https://v6.gh-proxy.com/https://github.com/daxiaamu/BambuMonitorPro/releases/download/v1.4.61/BambuMonitorPro-1.4.61.apk",
+    "https://gh.3w.pm/https://github.com/daxiaamu/BambuMonitorPro/releases/download/v1.4.61/BambuMonitorPro-1.4.61.apk",
+    "https://gh-proxy.org/https://github.com/daxiaamu/BambuMonitorPro/releases/download/v1.4.61/BambuMonitorPro-1.4.61.apk",
+    "https://gh-proxy.com/https://github.com/daxiaamu/BambuMonitorPro/releases/download/v1.4.61/BambuMonitorPro-1.4.61.apk",
+    "https://gh.monlor.com/https://github.com/daxiaamu/BambuMonitorPro/releases/download/v1.4.61/BambuMonitorPro-1.4.61.apk",
+    "https://ghproxy.vip/https://github.com/daxiaamu/BambuMonitorPro/releases/download/v1.4.61/BambuMonitorPro-1.4.61.apk",
+    "https://ghproxy.net/https://github.com/daxiaamu/BambuMonitorPro/releases/download/v1.4.61/BambuMonitorPro-1.4.61.apk",
+    "https://github.com/daxiaamu/BambuMonitorPro/releases/download/v1.4.61/BambuMonitorPro-1.4.61.apk"
+  ],
+  "versionCode": 69,
+  "versionName": "1.4.61"
+}
